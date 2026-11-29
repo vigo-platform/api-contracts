@@ -1,0 +1,258 @@
+syntax = "proto3";
+
+package vigo.storage.v1;
+
+option java_multiple_files = true;
+option java_package = "ir.vigoapp.contracts.storage.v1";
+option java_outer_classname = "StorageServiceProto";
+
+// =====================================
+//            STORAGE SERVICE
+// =====================================
+
+// Internal, service-to-service file storage.
+//
+// Who may call this service:
+// - Only trusted backend services (in practice User Service). Never a browser,
+//   never an athlete/coach/admin client, and never through the API gateway.
+// - Storage exposes no public REST API. This contract is the entire interface.
+//
+// Security:
+// - Transport must be encrypted and the caller must present a service identity.
+// - Storage does NOT decide whether a user may read a business document.
+//   The calling service authorizes the user first, then asks Storage for bytes
+//   or for a short-lived signed URL.
+// - Object keys, bucket names and credentials are never returned by this API.
+//
+// Responsibilities:
+// - Storage validates file content, enforces size limits, keeps metadata, and
+//   writes bytes through the configured BlobStore adapter (filesystem or S3).
+// - The caller owns business relationships (subscriptions, assignments,
+//   ownership) and must never forward a caller-supplied file ID without an
+//   authorization check on its own side.
+service StorageService {
+
+  // Uploads one file using client-streaming: the first message carries all
+  // metadata and every following message carries a chunk of bytes.
+  //
+  // The caller supplies the owner user id and a purpose so the stored file can
+  // be traced back to a business entity. Storage never generates a permanent URL
+  // for a PRIVATE file.
+  //
+  // Errors:
+  // INVALID_ARGUMENT: missing or malformed metadata, unsupported type, first
+  //   message without metadata, or an unknown purpose.
+  // RESOURCE_EXHAUSTED: the declared or actual size exceeds the configured limit.
+  // FAILED_PRECONDITION: the storage backend is unavailable or rejected the file.
+  // INTERNAL: unexpected failure; the caller may retry with a new request.
+  rpc UploadFile (stream UploadFileRequest) returns (UploadFileResponse);
+
+  // Returns metadata for one file id.
+  //
+  // Errors:
+  // INVALID_ARGUMENT: malformed file id.
+  // NOT_FOUND: unknown or deleted file.
+  rpc GetFileMetadata (GetFileMetadataRequest) returns (FileMetadataResponse);
+
+  // Returns the stable public URL of a PUBLIC file. Repeated calls return the
+  // same reference; it does not expire.
+  //
+  // Errors:
+  // INVALID_ARGUMENT: malformed file id.
+  // NOT_FOUND: unknown or deleted file.
+  // FAILED_PRECONDITION: the file is PRIVATE and has no public URL.
+  rpc GetPublicUrl (GetPublicUrlRequest) returns (PublicUrlResponse);
+
+  // Creates a short-lived signed URL for a PRIVATE file.
+  //
+  // The caller must have authorized the requesting user before this call.
+  // Storage performs no business authorization; it only issues the capability.
+  //
+  // Errors:
+  // INVALID_ARGUMENT: malformed file id or ttl out of range.
+  // NOT_FOUND: unknown or deleted file.
+  // FAILED_PRECONDITION: the file is PUBLIC, so no private link is needed.
+  rpc CreatePrivateDownloadUrl (CreatePrivateDownloadUrlRequest)
+      returns (PrivateDownloadUrlResponse);
+
+
+  // Streams the bytes of a PRIVATE file to an internal caller.
+  //
+  // Used when the configured backend cannot issue signed URLs (the filesystem
+  // adapter). The caller must have authorized the requesting user and must pass
+  // the bytes through its own authenticated endpoint; it must never expose this
+  // stream as a public download.
+  //
+  // Errors:
+  // INVALID_ARGUMENT: malformed file id.
+  // NOT_FOUND: unknown or deleted file.
+  // FAILED_PRECONDITION: the file is PUBLIC; use GetPublicUrl instead.
+  rpc DownloadFile (DownloadFileRequest) returns (stream DownloadFileResponse);
+
+  // Soft-deletes a file and removes its bytes.
+  //
+  // Errors:
+  // INVALID_ARGUMENT: malformed file id.
+  // NOT_FOUND: unknown file.
+  // PERMISSION_DENIED: the caller is not allowed to delete this file.
+  rpc DeleteFile (DeleteFileRequest) returns (DeleteFileResponse);
+}
+
+
+// =====================================
+//             SHARED TYPES
+// =====================================
+
+// Who can read the stored bytes.
+enum FileVisibility {
+  FILE_VISIBILITY_UNSPECIFIED = 0;
+
+  // Readable through a stable public URL. Use for profile images only.
+  FILE_VISIBILITY_PUBLIC = 1;
+
+  // Never publicly readable. Reachable only through a short-lived signed URL.
+  FILE_VISIBILITY_PRIVATE = 2;
+}
+
+// Business purpose of an uploaded file. Kept as an enum so a caller cannot
+// invent arbitrary categories and so retention/validation rules can differ later.
+enum FilePurpose {
+  FILE_PURPOSE_UNSPECIFIED = 0;
+
+  // Public coach or athlete avatar.
+  PROFILE_IMAGE = 1;
+
+  // Private scanned certificate attached to a coach application.
+  COACH_CERTIFICATE = 2;
+
+  // Private program file (workout, diet, supplement) addressed to an athlete.
+  ATHLETE_PROGRAM = 3;
+
+  // Any other private document owned by the calling service.
+  INTERNAL_DOCUMENT = 4;
+}
+
+enum FileStatus {
+  FILE_STATUS_UNSPECIFIED = 0;
+  FILE_STATUS_ACTIVE = 1;
+  FILE_STATUS_DELETED = 2;
+}
+
+message FileMetadata {
+  // Stable UUID string (36 characters) referencing the stored file.
+  string file_id = 1;
+
+  // Owner account id. Matches the numeric user id used by Auth and User.
+  int64 owner_user_id = 2;
+
+  FileVisibility visibility = 3;
+  FilePurpose purpose = 4;
+  FileStatus status = 5;
+
+  string original_filename = 6;
+  string content_type = 7;
+  int64 size_bytes = 8;
+  string checksum_sha256 = 9;
+
+  // Present only for an ACTIVE PUBLIC file.
+  optional string public_url = 10;
+
+  string created_at = 11;
+  string updated_at = 12;
+}
+
+
+// =====================================
+//                UPLOAD
+// =====================================
+
+message UploadMetadata {
+  string original_filename = 1;
+  string content_type = 2;
+  FileVisibility visibility = 3;
+  FilePurpose purpose = 4;
+
+  // Owner account id taken from the authenticated business caller, never from
+  // an end-user supplied value.
+  int64 owner_user_id = 5;
+
+  // Optional correlation id for tracing and audit.
+  optional string correlation_id = 6;
+}
+
+message UploadFileRequest {
+  oneof payload {
+    UploadMetadata metadata = 1;
+    bytes chunk = 2;
+  }
+}
+
+message UploadFileResponse {
+  FileMetadata file = 1;
+}
+
+
+// =====================================
+//            METADATA / URLS
+// =====================================
+
+message GetFileMetadataRequest {
+  string file_id = 1;
+}
+
+message FileMetadataResponse {
+  FileMetadata file = 1;
+}
+
+message DownloadFileRequest {
+  string file_id = 1;
+}
+
+message DownloadFileResponse {
+  bytes chunk = 1;
+}
+
+message GetPublicUrlRequest {
+  string file_id = 1;
+}
+
+message PublicUrlResponse {
+  string file_id = 1;
+  string url = 2;
+}
+
+message CreatePrivateDownloadUrlRequest {
+  string file_id = 1;
+
+  // Requested lifetime in seconds. Zero means the server default.
+  // The server clamps the value to its configured maximum.
+  int32 ttl_seconds = 2;
+
+  // Optional correlation id for audit of who requested access.
+  optional string correlation_id = 3;
+}
+
+message PrivateDownloadUrlResponse {
+  string file_id = 1;
+  string url = 2;
+
+  // Absolute expiry time, RFC 3339 UTC.
+  string expires_at = 3;
+}
+
+
+// =====================================
+//               DELETE
+// =====================================
+
+message DeleteFileRequest {
+  string file_id = 1;
+
+  // Owner account id of the caller's authenticated business principal.
+  int64 owner_user_id = 2;
+}
+
+message DeleteFileResponse {
+  string file_id = 1;
+  FileStatus status = 2;
+}

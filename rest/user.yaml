@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Vigo – User Service
-  version: 1.3.0
+  version: 1.5.0
   description: |
     User profiles, coach marketplace profiles, coach plans, coach–athlete relations, and admin coach vetting.
 
@@ -250,6 +250,56 @@ paths:
               schema: { $ref: '#/components/schemas/PlanResponse' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
+
+  # ---- Plan document (private file) ------------------------------------
+  /api/v1/plans/{plan_id}/file/download-url:
+    get:
+      tags: [Plans (catalogue)]
+      summary: Temporary link to a plan document
+      description: |
+        Allowed for an athlete holding a live subscription to this plan, the owning
+        coach, or an ADMIN. User performs this check before asking Storage for a
+        short-lived URL; Storage never decides subscription access.
+      operationId: getPlanDocumentUrl
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/PlanId' }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TemporaryFileUrlResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/plans/{plan_id}/file:
+    put:
+      tags: [Plans (catalogue)]
+      summary: Attach a PRIVATE document to my plan (owner COACH)
+      operationId: attachPlanDocument
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/PlanId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [file_id]
+              properties:
+                file_id: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Attached
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   /api/v1/plans/{plan_id}/purchase:
     post:
@@ -766,6 +816,84 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalError' }
 
+  # ---- Coach card and private file access (Sprint 3) --------------------
+  /api/v1/coaches/{coach_id}/card:
+    get:
+      tags: [Coach (public)]
+      summary: Public coach card resolved server-side
+      description: |
+        Same visibility rules as the public coach profile, plus `profile_image_url`.
+        User resolves the image through Storage, so no client ever calls Storage.
+        Certificates, storage keys and internal metadata are never included.
+      operationId: getCoachCard
+      security: []
+      parameters: [{ $ref: '#/components/parameters/CoachId' }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CoachCardResponse' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /api/v1/coaches/me/profile-image:
+    put:
+      tags: [Coach (self)]
+      summary: Link an uploaded PUBLIC image to my coach profile (COACH)
+      description: |
+        The file must already exist in Storage, be PUBLIC, and be owned by the
+        caller. User stores only the file reference; the bytes stay in Storage.
+      operationId: setCoachProfileImage
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [file_id]
+              properties:
+                file_id: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Linked
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CoachProfileImageResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/coaches/me/certificates/{file_id}/download-url:
+    get:
+      tags: [Coach (self)]
+      summary: Temporary link to one of my certificate documents (COACH, ADMIN)
+      description: |
+        Authorization happens here, not in Storage. The file id must belong to a
+        certificate of the caller's own application; an arbitrary id is rejected
+        even if Storage knows it. The returned URL is short-lived (about 10
+        minutes) and must be requested again after it expires.
+      operationId: getCertificateDownloadUrl
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: file_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TemporaryFileUrlResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   /internal/v1/plans/{plan_id}:
     get:
       tags: [Internal]
@@ -1010,6 +1138,47 @@ components:
         - type: object
           properties:
             data: { type: array, items: { $ref: '#/components/schemas/Subscription' } }
+
+    CoachCard:
+      allOf:
+        - $ref: '#/components/schemas/CoachProfile'
+        - type: object
+          properties:
+            profile_image_url:
+              type: string
+              nullable: true
+              description: Stable PUBLIC URL resolved from Storage; null when no image is set.
+    CoachCardResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/CoachCard' }
+    CoachProfileImage:
+      type: object
+      required: [coach_id, profile_image_file_id]
+      properties:
+        coach_id: { type: integer, format: int64 }
+        profile_image_file_id: { type: string, format: uuid }
+    CoachProfileImageResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/CoachProfileImage' }
+    TemporaryFileUrl:
+      type: object
+      required: [file_id, url, expires_at]
+      properties:
+        file_id: { type: string, format: uuid }
+        url: { type: string, description: Short-lived signed URL issued by Storage. }
+        expires_at: { type: string, description: RFC 3339 UTC expiry. }
+    TemporaryFileUrlResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/TemporaryFileUrl' }
 
     CoachApplicationRequest:
       type: object
