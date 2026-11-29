@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Vigo – User Service
-  version: 1.4.0
+  version: 1.5.0
   description: |
     User profiles, coach marketplace profiles, coach plans, coach–athlete relations, and admin coach vetting.
 
@@ -250,6 +250,56 @@ paths:
               schema: { $ref: '#/components/schemas/PlanResponse' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
+
+  # ---- Plan document (private file) ------------------------------------
+  /api/v1/plans/{plan_id}/file/download-url:
+    get:
+      tags: [Plans (catalogue)]
+      summary: Temporary link to a plan document
+      description: |
+        Allowed for an athlete holding a live subscription to this plan, the owning
+        coach, or an ADMIN. User performs this check before asking Storage for a
+        short-lived URL; Storage never decides subscription access.
+      operationId: getPlanDocumentUrl
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/PlanId' }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TemporaryFileUrlResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/plans/{plan_id}/file:
+    put:
+      tags: [Plans (catalogue)]
+      summary: Attach a PRIVATE document to my plan (owner COACH)
+      operationId: attachPlanDocument
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/PlanId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [file_id]
+              properties:
+                file_id: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Attached
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BaseResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   /api/v1/plans/{plan_id}/purchase:
     post:
