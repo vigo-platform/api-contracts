@@ -2,6 +2,9 @@ syntax = "proto3";
 
 package vigo.user.v1;
 
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
 option java_multiple_files = true;
 option java_package = "ir.vigoapp.contracts.user.v1";
 option java_outer_classname = "UserServiceProto";
@@ -17,6 +20,7 @@ option java_outer_classname = "UserServiceProto";
 // - All RPCs require encrypted transport and service authentication.
 // - Authorization must be enforced separately for each RPC.
 // - Credential lookup and mutation RPCs are restricted to Auth.
+// - Order is authorized only for ActivatePlanSubscription, via mTLS.
 // - Password hashes must never appear in logs or traces.
 //
 // Responsibilities:
@@ -98,6 +102,26 @@ service UserService {
   // PERMISSION_DENIED: Caller cannot perform this operation.
   rpc ChangeUserPassword (ChangeUserPasswordRequest)
       returns (ChangeUserPasswordResponse);
+
+  // Order calls this RPC after committing payment settlement. It is the gRPC
+  // equivalent of POST /internal/v1/orders/{order_id}/settlement.
+  //
+  // User looks up the purchase by purchase_reference and uses its stored athlete,
+  // plan and duration. Access starts at settled_at and ends after the stored
+  // duration, measured in 24-hour days.
+  //
+  // Successful activation returns OK with an empty response. Replays and
+  // concurrent calls for the same purchase and order return the same success
+  // without creating another subscription or changing its dates. Order retries
+  // UNAVAILABLE or DEADLINE_EXCEEDED with the same request.
+  //
+  // Errors:
+  // INVALID_ARGUMENT: Nonpositive ID or missing, invalid or future settled_at.
+  // NOT_FOUND: No purchase matches purchase_reference.
+  // FAILED_PRECONDITION: Purchase is bound to another order or subscription is cancelled.
+  // PERMISSION_DENIED: Caller identity is not authorized for this RPC.
+  rpc ActivatePlanSubscription (ActivatePlanSubscriptionRequest)
+      returns (google.protobuf.Empty);
 }
 
 
@@ -274,4 +298,20 @@ message ChangeUserPasswordRequest {
 message ChangeUserPasswordResponse {
   // Credential version after the successful update.
   int64 credential_version = 1;
+}
+
+
+// =====================================
+//       PLAN SUBSCRIPTION ACTIVATION
+// =====================================
+
+message ActivatePlanSubscriptionRequest {
+  // Positive purchase reference from the original CreatePlanOrder request.
+  int64 purchase_reference = 1;
+
+  // Positive order ID assigned by Order.
+  int64 order_id = 2;
+
+  // Required actual payment settlement time. Must be valid and in the past or present.
+  google.protobuf.Timestamp settled_at = 3;
 }
