@@ -1,94 +1,51 @@
-# Order integration — proposed contract (pending Order team confirmation)
+# Plan order integration
 
-No Order or Payment service exists in this organization yet: there is no
-repository and no contract in this repository. The User Service therefore
-implements only its **side** of the boundary, disabled by default, so that the
-platform is not left with an invented dependency.
+## Create an order
 
-## What User does today
+User authenticates the athlete, validates the selected plan, and persists an
+internal `purchase_reference` and an immutable `PlanQuote` before calling
+`vigo.order.v1.OrderService/CreatePlanOrder` over mTLS. User sends the stored
+reference, `athlete_id`, and quote on each attempt. The public purchase response
+exposes `orderId` so the athlete can continue to payment with Order.
 
-- `POST /api/v1/plans/{plan_id}/purchase` (ATHLETE) validates the plan, records a
-  `PENDING_PAYMENT` subscription, then calls Order synchronously.
-- The request body is empty. **User never forwards a client price** and never
-  stores an authoritative amount; `amount_due` in the response is always `null`.
-- If Order fails or is unconfigured, the pending subscription is deleted and the
-  caller receives `503 ORDER_UNAVAILABLE`. Nothing is activated.
-- `GET /api/v1/plans/subscriptions/me` returns the caller's subscriptions.
-- A payment-success event activates access. Activation is a conditional update
-  from `PENDING_PAYMENT`, and `consumed_events` deduplicates by `event_id`, so a
-  redelivery or duplicate cannot extend access twice.
+Order persists one order per `purchase_reference`. Reusing the reference with
+the same athlete and quote returns the existing `order_id`, including after a
+timeout or settlement. Reusing the reference with a different athlete or quote
+returns gRPC `ALREADY_EXISTS`. Order manages payment and verifies settlement.
 
-## Contract Order must confirm
+## Activate the subscription after settlement
 
-### Synchronous: create order
+After committing settlement, Order calls User directly on its internal REST
+endpoint. It sends `orderId` in the path and `purchaseReference` and `settledAt`
+in the JSON body. Use the Order service bearer token configured in User as
+`ORDER_CALLBACK_TOKEN`.
 
 ```http
-POST {ORDER_BASE_URL}/api/v1/orders
+POST /internal/v1/orders/731/settlement
+Authorization: Bearer <order-callback-token>
 Content-Type: application/json
 
 {
-  "plan_id": "uuid",
-  "coach_id": "uuid",
-  "athlete_id": "uuid",
-  "duration_days": 30,
-  "currency": "IRR"
+  "purchaseReference": 204,
+  "settledAt": "2026-12-04T16:30:00Z"
 }
 ```
 
-Response `201`/`200`:
+`purchaseReference` is the positive 64-bit ID from `CreatePlanOrder` and
+`settledAt` is the original settlement instant in RFC 3339 format. User binds
+the purchase to `orderId` and activates access from `settledAt` for the duration
+in its stored quote. `204 No Content` acknowledges activation or an already
+applied settlement. User returns `404` for an unknown purchase reference and
+`409` for an order ID that conflicts with the purchase or a cancelled
+subscription. Order retries a timeout or temporary delivery failure with the
+same path and body. A replay does not extend access.
 
-```json
-{ "order_id": "uuid", "status": "PENDING" }
-```
+See the [User OpenAPI contract](../rest/user.yaml) for the callback definition.
 
-Order owns the price snapshot, order persistence and payment initiation. User
-sends `duration_days` only so Order can validate the plan window; it is not a
-price.
+## Java contract release
 
-### Asynchronous: payment success
-
-Topic `order.events` (override with `ORDER_PAYMENT_TOPIC`), keyed by the order id,
-using the existing Vigo envelope:
-
-```json
-{
-  "event_id": "uuid",
-  "event_type": "OrderPaid",
-  "event_version": 1,
-  "occurred_at": "2026-11-18T10:00:00Z",
-  "producer": "order-service",
-  "aggregate_id": "order uuid",
-  "aggregate_version": 1,
-  "data": {
-    "order_id": "uuid",
-    "athlete_id": "uuid",
-    "plan_id": "uuid",
-    "amount": 500000,
-    "currency": "IRR"
-  }
-}
-```
-
-User reads only `event_id`, `order_id` and `occurred_at`. `amount` and `currency`
-are not copied into User state because Order remains the source of truth; they are
-present so that future reconciliation can compare records without a synchronous
-call.
-
-### Enabling it
-
-```dotenv
-ORDER_BASE_URL=https://order.internal
-ORDER_PAYMENT_EVENTS_ENABLED=true
-ORDER_PAYMENT_TOPIC=order.events
-```
-
-`ORDER_BASE_URL` must be HTTPS unless `ORDER_ALLOW_HTTP=true` is set for local
-development. Until these are set the listener is not registered and purchases
-return `503`, so enabling the feature is an explicit deployment decision.
-
-### Open questions for the Order owner
-
-1. Is `POST /api/v1/orders` the agreed path and is `order_id` returned immediately?
-2. Is `order.events` the agreed topic, and is `OrderPaid` the agreed event name?
-3. Does Order guarantee that `OrderPaid` is published only after a settled payment?
-4. What identifies a refunded or failed order, and should User revoke access on it?
+User and Order use `ir.vigoapp.contracts:order-grpc-contract:2.0.0`, published
+from `grpc/order/v2.0.0`. The generated package and `CreatePlanOrder` RPC path
+stay the same. The request keeps field 1 for the purchase reference, and the
+response contains `order_id` at field 1. Update User's client and Order's server
+implementation together to switch activation to the REST callback.
