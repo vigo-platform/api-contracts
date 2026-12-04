@@ -1,18 +1,16 @@
 openapi: 3.0.3
 info:
   title: Vigo – User Service
-  version: 1.6.0
+  version: 1.7.0
   description: |
     User profiles, coach marketplace profiles, coach plans, coach–athlete relations, and admin coach vetting.
 
     **Not in this service:** registration, login, passwords, OTP, tokens, sessions → see the Auth Service contract.
 
     ## Identity
-    The API Gateway validates the access token (RS256) and injects two headers on every authenticated request:
-    `X-User-Id` (uuid, the JWT `sub`) and `X-User-Role` (`ATHLETE | COACH | ADMIN`, the JWT `role` claim).
-    This service never parses JWTs. Clients must never send these headers themselves (the Gateway overwrites them).
-    The role claim is only refreshed when a new access token is issued: after an admin approves a coach,
-    the client must call Auth `/refresh` (or log in again) to get a token with `role = COACH`.
+    For checkout, send the Auth access token as `Authorization: Bearer <token>` through the API Gateway.
+    User validates the JWT and checks the account's current status and role. Identity comes from the token's
+    numeric `sub` and signed `roles` claims.
 
     ## Ownership (who is the source of truth)
     | Data | Owner | How User Service gets it |
@@ -20,6 +18,7 @@ info:
     | email, password, sessions, verified phone | Auth | events `UserRegistered`, `PhoneVerified` (topic `auth.events`) |
     | display name, birth date, gender, avatar | User | this API |
     | role, status (ACTIVE / SUSPENDED) | User (decision), mirrored by Auth | User publishes `UserRoleChanged`, `UserStatusChanged` (topic `user.events`) |
+    | plan subscriptions | User | Order confirms payment settlement via the internal activation RPC |
     | coach–athlete relations | User (read model) | events `SubscriptionActivated / Expired / Cancelled` (topic `subscription.events`, published by Order service) |
 
     See `events.md` for all event payloads.
@@ -29,9 +28,9 @@ info:
     the response is `404` with code `PROFILE_NOT_READY` and a `Retry-After: 2` header; the client should retry.
 
     ## Conventions
-    - All JSON field names, query parameters and path parameters are `snake_case`; enum values are `UPPER_CASE`.
-    - Every response uses the standard envelope `{success, code, message, message_fa, data, timestamp}`.
-    - Money (`price`, `min_plan_price`) is an integer amount in **Toman**.
+    - Checkout JSON uses `camelCase`, and path variables use `snake_case`. See each schema for field names.
+    - Responses use the envelope `{success, code, message, messageFa, data, timestamp}`.
+    - Checkout amounts with currency `IRR` are integers in whole rials.
     - Paths starting with `/internal/` are **not routed through the Gateway**; they are only reachable inside the cluster.
     - `/api/v1/coaches/me` is a literal path and takes precedence over `/api/v1/coaches/{coach_id}`.
 
@@ -50,6 +49,7 @@ tags:
   - name: Relations
   - name: Admin
   - name: Plans (catalogue)
+  - name: Athlete checkout
   - name: Coach applications (public)
   - name: Coach applications (admin)
   - name: Internal
@@ -215,7 +215,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
 
-  # ---- Plan catalogue (public) and purchase (athlete) --------------------
+  # ---- Plan catalogue (public) -------------------------------------------
   /api/v1/plans:
     get:
       tags: [Plans (catalogue)]
@@ -301,48 +301,134 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
-  /api/v1/plans/{plan_id}/purchase:
+  /api/v1/users/me/plans/{plan_id}/purchase:
     post:
-      tags: [Plans (catalogue)]
-      summary: Request an order for a plan (ATHLETE)
+      tags: [Athlete checkout]
+      summary: Start a plan purchase (ATHLETE)
       description: |
-        Creates a PENDING_PAYMENT subscription and asks the Order service to create
-        the order. The request carries no price: **a client-supplied price is never
-        accepted**, and the Order service owns the authoritative price snapshot.
-        Access is activated only by a payment-success event. When Order is
-        unavailable the response is `503 ORDER_UNAVAILABLE` and no subscription is kept.
+        User saves the selected plan's price, currency and duration before asking Order
+        to create the order. The response provides `data.orderId` for checkout through
+        the Order API. Subscription access starts after settlement and activation.
+
+        Generate one UUID per purchase attempt. Send it as the JSON `idempotencyKey`
+        or the `Idempotency-Key` header with an empty body. If both are sent, use the
+        same UUID in both. Send the JSON form from browsers using the Gateway's
+        default cross-origin header allowlist.
+
+        Retry the same plan and UUID after a timeout or `503 ORDER_UNAVAILABLE`.
+        Order creation may already have succeeded. A successful replay returns the
+        original order ID. See [the checkout guide](../docs/order-integration.md).
       operationId: purchasePlan
       security: [{ bearerAuth: [] }]
-      parameters: [{ $ref: '#/components/parameters/PlanId' }]
+      parameters:
+        - name: plan_id
+          in: path
+          required: true
+          schema: { type: integer, format: int64, minimum: 1, example: 42 }
+        - name: Idempotency-Key
+          in: header
+          description: UUID for this purchase attempt. Required when the JSON body is omitted.
+          schema: { type: string, format: uuid }
+      requestBody:
+        description: Required when the header is omitted. A supplied JSON object must include `idempotencyKey`.
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlanPurchaseRequest' }
       responses:
-        '202':
-          description: Order requested; payment pending
+        '200':
+          description: Order created or original order returned on retry
+          headers:
+            Cache-Control: { schema: { type: string, example: no-store } }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/PlanPurchaseResponse' }
+              example:
+                success: true
+                code: SUCCESS
+                message: Operation successful
+                messageFa: عملیات موفق بود
+                data: { orderId: 9001 }
+                timestamp: '2026-12-04T16:25:00Z'
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '409':
+          description: |
+            - `PURCHASE_KEY_REUSED`: The athlete already used this UUID for a different plan.
+            - `PLAN_PURCHASE_ALREADY_OPEN`: The athlete already has an active subscription to this plan.
+            - `PLAN_ARCHIVED` or `PLAN_INACTIVE`: The plan is unavailable for new purchases.
+            - `ORDER_PRECONDITION` or `ORDER_QUOTE_CONFLICT`: Order rejected creation.
+            - `INVALID_STATE`: The request conflicts with stored data.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '500': { $ref: '#/components/responses/InternalError' }
+        '502':
+          description: '`ORDER_INVALID_RESPONSE`: Order returned an invalid ID.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '503':
-          description: Order service unavailable or purchases disabled
+          description: '`ORDER_UNAVAILABLE`: Order is unavailable or creation could not be confirmed. Retry with the same UUID.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
 
-  /api/v1/plans/subscriptions/me:
+  /api/v1/users/me/subscriptions:
     get:
-      tags: [Plans (catalogue)]
+      tags: [Athlete checkout]
       summary: My plan subscriptions (ATHLETE)
+      description: |
+        Returns the signed-in athlete's subscriptions, newest first. The default
+        view includes active subscriptions within their access window. Set
+        `active=false` for expired and cancelled subscriptions. The plan's current
+        catalogue state is exposed as `planArchived`. Archiving preserves an
+        existing subscription's access window. Pending purchases are tracked in Order.
+        The pagination offset (`page * size`) must fit in a signed 32-bit integer.
       operationId: listMySubscriptions
       security: [{ bearerAuth: [] }]
+      parameters:
+        - name: active
+          in: query
+          description: Set to false for expired and cancelled subscriptions.
+          schema: { type: boolean, default: true }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Size' }
       responses:
         '200':
-          description: OK
+          description: Page of subscriptions in `data.content`
+          headers:
+            Cache-Control: { schema: { type: string, example: no-store } }
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/SubscriptionListResponse' }
+              schema: { $ref: '#/components/schemas/SubscriptionPageResponse' }
+              example:
+                success: true
+                code: SUCCESS
+                message: Operation successful
+                messageFa: عملیات موفق بود
+                data:
+                  page: 0
+                  size: 20
+                  totalElements: 1
+                  totalPages: 1
+                  content:
+                    - subscriptionId: 301
+                      orderId: 9001
+                      planId: 42
+                      coachId: 9
+                      planTitle: برنامه تمرین
+                      amount: 350000
+                      currency: IRR
+                      durationDays: 30
+                      status: ACTIVE
+                      planArchived: false
+                      startsAt: '2026-12-04T16:30:00Z'
+                      endsAt: '2027-01-03T16:30:00Z'
+                      createdAt: '2026-12-04T16:30:01Z'
+                timestamp: '2026-12-04T16:31:00Z'
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
@@ -926,23 +1012,6 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
-  /internal/v1/plans/{plan_id}:
-    get:
-      tags: [Internal]
-      summary: Plan snapshot for Order service (cluster-internal)
-      description: Returns 409 `PLAN_ARCHIVED` if the plan can no longer be bought.
-      operationId: internalGetPlan
-      parameters: [{ $ref: '#/components/parameters/PlanId' }]
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/InternalPlanResponse' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
-        '500': { $ref: '#/components/responses/InternalError' }
-
   /internal/v1/users/{user_id}/summary:
     get:
       tags: [Internal]
@@ -964,7 +1033,7 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
-      description: Access token issued by Auth. `sub` is the public UUID; `role` drives authorization.
+      description: Access token issued by Auth. `sub` contains the numeric user ID and `roles` contains the signed roles.
   parameters:
     ApplicationId:
       name: application_id
@@ -1055,21 +1124,21 @@ components:
   schemas:
     FieldIssue:
       type: object
-      required: [field, code, message, message_fa]
+      required: [field, code, message, messageFa]
       properties:
         field: { type: string, example: display_name }
         code: { type: string, example: INVALID_FORMAT }
         message: { type: string, example: Must not be blank }
-        message_fa: { type: string, example: این فیلد نمی‌تواند خالی باشد }
+        messageFa: { type: string, example: این فیلد نمی‌تواند خالی باشد }
 
     BaseResponse:
       type: object
-      required: [success, code, message, message_fa, timestamp]
+      required: [success, code, message, messageFa, timestamp]
       properties:
         success: { type: boolean }
         code: { type: string }
         message: { type: string }
-        message_fa: { type: string }
+        messageFa: { type: string }
         timestamp: { type: string, format: date-time }
 
     EmptyResponse:
@@ -1104,11 +1173,6 @@ components:
     RelationStatus: { type: string, enum: [ACTIVE, EXPIRED] }
     PlanStatus: { type: string, enum: [ACTIVE, ARCHIVED] }
     Gender: { type: string, enum: [MALE, FEMALE, OTHER] }
-    PlanInclude:
-      type: string
-      description: WORKOUT, DIET and SUPPLEMENT use the same words as the Storage `FileCategory`.
-      enum: [WORKOUT, DIET, SUPPLEMENT, CHAT_SUPPORT]
-
     PlanInclude: { type: string, enum: [WORKOUT, NUTRITION, SUPPLEMENT, CHAT_SUPPORT] }
 
     CoachPlan:
@@ -1134,33 +1198,36 @@ components:
           properties:
             content: { type: array, items: { $ref: '#/components/schemas/CoachPlan' } }
 
+    PlanPurchaseRequest:
+      type: object
+      additionalProperties: false
+      required: [idempotencyKey]
+      properties:
+        idempotencyKey: { type: string, format: uuid, example: 7ebda44d-e116-4cfd-a29a-c31e9333c7c4 }
+
     PlanPurchase:
       type: object
-      required: [subscription_id, order_id, plan_id, status, payment_required]
+      required: [orderId]
       properties:
-        subscription_id: { type: string, format: uuid }
-        order_id: { type: string, format: uuid }
-        plan_id: { type: string, format: uuid }
-        status: { type: string, enum: [PENDING_PAYMENT] }
-        amount_due:
-          type: integer
-          format: int64
-          nullable: true
-          description: Always null here; the authoritative amount is reported by Order.
-        payment_required: { type: boolean }
+        orderId: { type: integer, format: int64, minimum: 1, example: 9001 }
 
     Subscription:
       type: object
-      required: [subscription_id, plan_id, coach_id, status]
+      required: [subscriptionId, orderId, planId, coachId, planTitle, amount, currency, durationDays, status, planArchived, startsAt, endsAt, createdAt]
       properties:
-        subscription_id: { type: string, format: uuid }
-        plan_id: { type: string, format: uuid }
-        coach_id: { type: string, format: uuid }
-        order_id: { type: string, format: uuid, nullable: true }
-        status: { type: string, enum: [PENDING_PAYMENT, ACTIVE, EXPIRED, CANCELLED] }
-        starts_at: { type: string, format: date-time, nullable: true }
-        ends_at: { type: string, format: date-time, nullable: true }
-        created_at: { type: string, format: date-time }
+        subscriptionId: { type: integer, format: int64, minimum: 1 }
+        orderId: { type: integer, format: int64, minimum: 1, nullable: true }
+        planId: { type: integer, format: int64, minimum: 1 }
+        coachId: { type: integer, format: int64, minimum: 1 }
+        planTitle: { type: string, description: Saved title with a catalogue fallback for older subscriptions. }
+        amount: { type: integer, format: int64, minimum: 0, nullable: true, description: Saved amount in whole currency units. IRR amounts are in whole rials. }
+        currency: { type: string, pattern: '^[A-Z]{3}$', nullable: true, example: IRR }
+        durationDays: { type: integer, format: int32, minimum: 1, nullable: true }
+        status: { type: string, enum: [ACTIVE, EXPIRED, CANCELLED] }
+        planArchived: { type: boolean }
+        startsAt: { type: string, format: date-time, nullable: true }
+        endsAt: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
 
     PlanPageResponse:
       allOf:
@@ -1172,14 +1239,28 @@ components:
       allOf:
         - $ref: '#/components/schemas/BaseResponse'
         - type: object
+          required: [data]
           properties:
             data: { $ref: '#/components/schemas/PlanPurchase' }
-    SubscriptionListResponse:
+    SubscriptionPageResponse:
       allOf:
         - $ref: '#/components/schemas/BaseResponse'
         - type: object
+          required: [data]
           properties:
-            data: { type: array, items: { $ref: '#/components/schemas/Subscription' } }
+            data: { $ref: '#/components/schemas/SubscriptionPage' }
+
+    SubscriptionPage:
+      type: object
+      required: [page, size, totalElements, totalPages, content]
+      properties:
+        page: { type: integer, format: int32, minimum: 0 }
+        size: { type: integer, format: int32, minimum: 1, maximum: 100 }
+        totalElements: { type: integer, format: int64, minimum: 0 }
+        totalPages: { type: integer, format: int32, minimum: 0 }
+        content:
+          type: array
+          items: { $ref: '#/components/schemas/Subscription' }
 
     CoachCard:
       allOf:
@@ -1515,20 +1596,6 @@ components:
             created_at: { type: string, format: date-time }
             updated_at: { type: string, format: date-time }
 
-    InternalPlan:
-      type: object
-      required: [plan_id, coach_id, title, price, duration_days, status]
-      properties:
-        plan_id: { type: string, format: uuid }
-        coach_id: { type: string, format: uuid }
-        title: { type: string }
-        price: { type: integer, format: int64, description: Amount in Toman }
-        duration_days: { type: integer }
-        includes:
-          type: array
-          items: { $ref: '#/components/schemas/PlanInclude' }
-        status: { $ref: '#/components/schemas/PlanStatus' }
-
     Relation:
       type: object
       description: Read model built from the `subscription.events` topic. `relation_id` equals the subscription id.
@@ -1612,13 +1679,6 @@ components:
             data:
               type: array
               items: { $ref: '#/components/schemas/Relation' }
-
-    InternalPlanResponse:
-      allOf:
-        - $ref: '#/components/schemas/BaseResponse'
-        - type: object
-          properties:
-            data: { $ref: '#/components/schemas/InternalPlan' }
 
     UserSummaryResponse:
       allOf:

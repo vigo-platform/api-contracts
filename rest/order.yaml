@@ -1,0 +1,314 @@
+openapi: 3.0.3
+info:
+  title: Vigo – Order Service
+  version: 1.0.0
+  description: |
+    Review plan orders and complete test checkout through the API Gateway.
+    Start purchases with `POST /api/v1/users/me/plans/{plan_id}/purchase` in the
+    User API. Pass the returned `data.orderId` to the Order API.
+
+    Send an Auth access token as a Bearer token. Order and plan IDs are numeric
+    64-bit integers. Order amounts in `IRR` are expressed in whole rials. See
+    [the checkout guide](../docs/order-integration.md) for the full flow.
+servers:
+  - url: http://localhost:8080
+    description: API Gateway (local)
+tags:
+  - name: Orders
+security:
+  - bearerAuth: []
+
+paths:
+  /api/v1/orders:
+    get:
+      tags: [Orders]
+      summary: List plan orders (ATHLETE or ADMIN)
+      operationId: listOrders
+      description: |
+        Returns orders by descending order ID. Athletes see only their own orders.
+        Admins can read all orders. Any supplied filters are combined with AND and
+        matched exactly. An athlete's `athleteId` filter can only narrow their own results.
+      parameters:
+        - name: orderId
+          in: query
+          schema: { $ref: '#/components/schemas/PositiveId' }
+        - name: purchaseReference
+          in: query
+          description: The purchase reference returned in Order details.
+          schema: { $ref: '#/components/schemas/PositiveId' }
+        - name: athleteId
+          in: query
+          schema: { $ref: '#/components/schemas/PositiveId' }
+        - name: planId
+          in: query
+          schema: { $ref: '#/components/schemas/PositiveId' }
+        - name: coachId
+          in: query
+          schema: { $ref: '#/components/schemas/PositiveId' }
+        - name: title
+          in: query
+          description: Exact title in the saved plan snapshot.
+          schema: { type: string, maxLength: 100, pattern: '^[^\x00]*$' }
+        - name: amount
+          in: query
+          description: Exact amount in whole currency units. IRR amounts are in rials.
+          schema: { $ref: '#/components/schemas/Amount' }
+        - name: currency
+          in: query
+          description: Three uppercase letters. Stored orders use IRR.
+          schema: { type: string, pattern: '^[A-Z]{3}$', example: IRR }
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/OrderStatus' }
+        - name: page
+          in: query
+          description: Zero-based page. The offset (`page * size`) must fit in a signed 32-bit integer.
+          schema: { type: integer, format: int32, minimum: 0, default: 0 }
+        - name: size
+          in: query
+          schema: { type: integer, format: int32, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        '200':
+          description: Page of orders in `data.items`
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderPageResponse' }
+              example:
+                success: true
+                code: SUCCESS
+                message: Operation successful
+                messageFa: عملیات موفق بود
+                data: { items: [], page: 0, size: 20, totalElements: 0, totalPages: 0 }
+                timestamp: '2026-12-04T16:24:00Z'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /api/v1/orders/{order_id}:
+    get:
+      tags: [Orders]
+      summary: Get order details (owner ATHLETE or ADMIN)
+      operationId: getOrder
+      description: |
+        Returns the order's status and timestamps with the plan snapshot saved at
+        purchase time. Use `data.plan.amount` and `data.plan.currency` for the
+        checkout total. `subscriptionActivationStatus` is null before checkout
+        and for older orders that lack activation tracking.
+      parameters:
+        - { $ref: '#/components/parameters/OrderId' }
+      responses:
+        '200':
+          description: Order and original plan snapshot
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderDetailsResponse' }
+              example:
+                success: true
+                code: SUCCESS
+                message: Operation successful
+                messageFa: عملیات موفق بود
+                data:
+                  orderId: 9001
+                  purchaseReference: 204
+                  athleteId: 51
+                  status: CREATED
+                  plan: { planId: 42, coachId: 9, title: برنامه تمرین, amount: 350000, currency: IRR, durationDays: 30 }
+                  createdAt: '2026-12-04T16:25:00Z'
+                  settledAt: null
+                  subscriptionActivationStatus: null
+                timestamp: '2026-12-04T16:26:00Z'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/OrderNotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /api/v1/orders/{order_id}/fake-payment:
+    post:
+      tags: [Orders]
+      summary: Settle a test order and activate the subscription (owner ATHLETE)
+      operationId: payOrderForTesting
+      description: |
+        Available in test environments with `ORDER_FAKE_PAYMENT_ENABLED=true`.
+        Send an empty body. A first payment requires a `CREATED` order, including
+        orders with a zero amount. Order saves settlement and then calls User to
+        activate the subscription. HTTP 200 confirms both `status=SETTLED` and
+        `subscriptionActivationStatus=ACTIVATED`.
+
+        If the POST times out or returns `503 SUBSCRIPTION_ACTIVATION_PENDING`,
+        repeat the same POST with the same order ID. Order uses the settlement
+        it already saved, and a completed replay returns the settled order.
+      parameters:
+        - { $ref: '#/components/parameters/OrderId' }
+      responses:
+        '200':
+          description: The order is settled and User confirmed subscription activation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderDetailsResponse' }
+              example:
+                success: true
+                code: SUCCESS
+                message: Operation successful
+                messageFa: عملیات موفق بود
+                data:
+                  orderId: 9001
+                  purchaseReference: 204
+                  athleteId: 51
+                  status: SETTLED
+                  plan: { planId: 42, coachId: 9, title: برنامه تمرین, amount: 350000, currency: IRR, durationDays: 30 }
+                  createdAt: '2026-12-04T16:25:00Z'
+                  settledAt: '2026-12-04T16:30:00Z'
+                  subscriptionActivationStatus: ACTIVATED
+                timestamp: '2026-12-04T16:30:01Z'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: '`ORDER_NOT_FOUND` for a missing or unowned order. `NOT_FOUND` when test payment is disabled.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: |
+            - `ORDER_NOT_PAYABLE`: The order is in a state that cannot start or resume test payment.
+            - `SUBSCRIPTION_ACTIVATION_REJECTED`: Payment was settled and User rejected activation.
+            - `INVALID_STATE`: The request conflicts with stored data.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502':
+          description: '`SUBSCRIPTION_ACTIVATION_FAILED`: Payment was settled and User did not confirm activation.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '503':
+          description: '`SUBSCRIPTION_ACTIVATION_PENDING`: Payment was settled. Retry the same POST to confirm activation.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    OrderId:
+      name: order_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/PositiveId' }
+  responses:
+    BadRequest:
+      description: '`VALIDATION_FAILED`: Invalid ID, filter or pagination.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    Unauthorized:
+      description: '`UNAUTHORIZED`: Missing or invalid access token.'
+      headers:
+        WWW-Authenticate: { schema: { type: string, example: Bearer } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    Forbidden:
+      description: '`FORBIDDEN`: The token lacks a role allowed for this endpoint.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    OrderNotFound:
+      description: '`ORDER_NOT_FOUND`: The order does not exist or is outside the caller’s scope.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    InternalError:
+      description: '`INTERNAL_SERVER_ERROR`: Unexpected service error.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+  schemas:
+    PositiveId: { type: integer, format: int64, minimum: 1 }
+    Amount: { type: integer, format: int64, minimum: 0 }
+    OrderStatus:
+      type: string
+      enum: [CREATED, PROCESSING, SETTLED, CANCELLED]
+      description: CREATED is awaiting payment. PROCESSING is a legacy state. SETTLED records payment settlement.
+    PlanQuote:
+      type: object
+      required: [planId, coachId, title, amount, currency, durationDays]
+      properties:
+        planId: { $ref: '#/components/schemas/PositiveId' }
+        coachId: { $ref: '#/components/schemas/PositiveId' }
+        title: { type: string, minLength: 1, maxLength: 100 }
+        amount: { $ref: '#/components/schemas/Amount' }
+        currency: { type: string, enum: [IRR] }
+        durationDays: { type: integer, format: int32, minimum: 1 }
+    OrderDetails:
+      type: object
+      required: [orderId, purchaseReference, athleteId, status, plan, createdAt, settledAt, subscriptionActivationStatus]
+      properties:
+        orderId: { $ref: '#/components/schemas/PositiveId' }
+        purchaseReference: { $ref: '#/components/schemas/PositiveId' }
+        athleteId: { $ref: '#/components/schemas/PositiveId' }
+        status: { $ref: '#/components/schemas/OrderStatus' }
+        plan: { $ref: '#/components/schemas/PlanQuote' }
+        createdAt: { type: string, format: date-time }
+        settledAt: { type: string, format: date-time, nullable: true }
+        subscriptionActivationStatus:
+          type: string
+          nullable: true
+          enum: [PENDING, ACTIVATED, null]
+          description: PENDING means payment has settled and activation is awaiting confirmation.
+    OrderPage:
+      type: object
+      required: [items, page, size, totalElements, totalPages]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/OrderDetails' }
+        page: { type: integer, format: int32, minimum: 0 }
+        size: { type: integer, format: int32, minimum: 1, maximum: 100 }
+        totalElements: { type: integer, format: int64, minimum: 0 }
+        totalPages: { type: integer, format: int32, minimum: 0 }
+    BaseResponse:
+      type: object
+      required: [success, code, message, messageFa, data, timestamp]
+      properties:
+        success: { type: boolean }
+        code: { type: string }
+        message: { type: string }
+        messageFa: { type: string }
+        timestamp: { type: string, format: date-time }
+    FieldIssue:
+      type: object
+      required: [field, code, message, messageFa]
+      properties:
+        field: { type: string }
+        code: { type: string }
+        message: { type: string }
+        messageFa: { type: string }
+    ErrorResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          properties:
+            data:
+              type: array
+              nullable: true
+              items: { $ref: '#/components/schemas/FieldIssue' }
+    OrderDetailsResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/OrderDetails' }
+    OrderPageResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/OrderPage' }
