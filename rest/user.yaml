@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Vigo – User Service
-  version: 1.5.0
+  version: 1.6.0
   description: |
     User profiles, coach marketplace profiles, coach plans, coach–athlete relations, and admin coach vetting.
 
@@ -838,6 +838,38 @@ paths:
         '500': { $ref: '#/components/responses/InternalError' }
 
   /api/v1/coaches/me/profile-image:
+    post:
+      tags: [Coach (self)]
+      summary: Upload a profile image (COACH)
+      description: |
+        Browser-facing upload. User forwards the bytes to Storage over the internal
+        gRPC contract as PUBLIC with purpose PROFILE_IMAGE and links the returned
+        reference to the caller's coach profile. The client never reaches Storage.
+        Maximum size 20 MiB; the extension and the real bytes must agree.
+      operationId: uploadCoachProfileImage
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        '200':
+          description: Uploaded and linked
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CoachProfileImageResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+
     put:
       tags: [Coach (self)]
       summary: Link an uploaded PUBLIC image to my coach profile (COACH)
@@ -991,6 +1023,16 @@ components:
         On `PROFILE_NOT_READY` retry after the `Retry-After` delay.
       headers:
         Retry-After: { schema: { type: integer, example: 2 } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    PayloadTooLarge:
+      description: File exceeds the size limit (HTTP 413)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    UnsupportedMediaType:
+      description: Unsupported file type (HTTP 415)
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
