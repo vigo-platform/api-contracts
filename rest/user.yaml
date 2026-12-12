@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Vigo – User Service
-  version: 1.7.0
+  version: 1.8.0
   description: |
     User profiles, coach marketplace profiles, coach plans, coach–athlete relations, and admin coach vetting.
 
@@ -374,6 +374,124 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  # ---- Coach program delivery (Storage integration) --------------------
+  /api/v1/coaches/me/subscriptions:
+    get:
+      tags: [Coach (self)]
+      summary: List my subscriptions with delivery state (COACH)
+      description: |
+        Lists the coach's subscriptions so the coach can see which athlete is
+        waiting for a program. `deliveryStatus` is `WAITING_FOR_PROGRAM` or
+        `DELIVERED`. Newest first.
+      operationId: listCoachSubscriptions
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Size' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CoachSubscriptionPageResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /api/v1/coaches/me/subscriptions/{subscription_id}/program-files:
+    post:
+      tags: [Coach (self)]
+      summary: Upload a program file for a subscription (COACH)
+      description: |
+        Stores the file as PRIVATE with purpose ATHLETE_PROGRAM and returns only a
+        file reference; no public URL is produced. The subscription must belong to
+        the caller. Maximum 20 MiB. When the upload slots are exhausted the
+        response is `429 PROGRAM_UPLOAD_BUSY`.
+      operationId: uploadSubscriptionProgram
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/SubscriptionId' }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        '201':
+          description: Uploaded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramUploadResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429':
+          description: Upload capacity temporarily full
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /api/v1/coaches/me/subscriptions/{subscription_id}/program:
+    put:
+      tags: [Coach (self)]
+      summary: Assign an uploaded program to a subscription (COACH)
+      description: |
+        Attaches a previously uploaded PRIVATE file and marks the delivery as
+        `DELIVERED`. `expected_revision` is an optimistic lock: send the revision
+        observed earlier, and a stale value is rejected instead of overwriting a
+        newer delivery.
+      operationId: assignSubscriptionProgram
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/SubscriptionId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProgramAssignmentRequest' }
+      responses:
+        '200':
+          description: Assigned
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramAssignmentResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /api/v1/users/me/subscriptions/{subscription_id}/program/download-url:
+    get:
+      tags: [Athlete checkout]
+      summary: Temporary link to my delivered program (ATHLETE)
+      description: |
+        Allowed only for a subscription that belongs to the caller and has a
+        delivered program. User performs this check before asking Storage for a
+        short-lived URL; Storage never decides subscription access.
+      operationId: getAthleteProgramDownloadUrl
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/SubscriptionId' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramDownloadUrlResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
 
   /api/v1/users/me/subscriptions:
     get:
@@ -1056,6 +1174,11 @@ components:
     UserId: { name: user_id, in: path, required: true, schema: { type: string, format: uuid } }
     CoachId: { name: coach_id, in: path, required: true, schema: { type: string, format: uuid } }
     PlanId: { name: plan_id, in: path, required: true, schema: { type: string, format: uuid } }
+    SubscriptionId:
+      name: subscription_id
+      in: path
+      required: true
+      schema: { type: integer, format: int64, minimum: 1 }
     Page:
       name: page
       in: query
@@ -1210,6 +1333,91 @@ components:
       required: [orderId]
       properties:
         orderId: { type: integer, format: int64, minimum: 1, example: 9001 }
+
+    CoachSubscriptionSummary:
+      type: object
+      required: [subscription_id, athlete_id, plan_id, plan_title, subscription_status, delivery_status, program_revision]
+      description: Program delivery view of one subscription, returned to the coach.
+      properties:
+        subscription_id: { type: integer, format: int64, minimum: 1 }
+        athlete_id: { type: integer, format: int64, minimum: 1 }
+        athlete_display_name: { type: string }
+        plan_id: { type: integer, format: int64, minimum: 1 }
+        plan_title: { type: string }
+        subscription_status: { type: string, enum: [ACTIVE, EXPIRED, CANCELLED] }
+        starts_at: { type: string, format: date-time, nullable: true }
+        ends_at: { type: string, format: date-time, nullable: true }
+        delivery_status: { type: string, enum: [WAITING_FOR_PROGRAM, DELIVERED] }
+        program_revision: { type: integer, minimum: 0 }
+        program_assigned_at: { type: string, format: date-time, nullable: true }
+
+    CoachSubscriptionPage:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          properties:
+            content:
+              type: array
+              items: { $ref: '#/components/schemas/CoachSubscriptionSummary' }
+
+    ProgramUpload:
+      type: object
+      required: [file_id]
+      description: Private Storage reference returned after an upload; no public URL.
+      properties:
+        file_id: { type: string, format: uuid }
+
+    ProgramAssignmentRequest:
+      type: object
+      additionalProperties: false
+      required: [file_id, expected_revision]
+      properties:
+        file_id: { type: string, format: uuid }
+        expected_revision: { type: integer, minimum: 0 }
+
+    ProgramAssignment:
+      type: object
+      required: [subscription_id, file_id, delivery_status, program_revision]
+      properties:
+        subscription_id: { type: integer, format: int64, minimum: 1 }
+        file_id: { type: string, format: uuid }
+        delivery_status: { type: string, enum: [WAITING_FOR_PROGRAM, DELIVERED] }
+        program_revision: { type: integer, minimum: 0 }
+        program_assigned_at: { type: string, format: date-time, nullable: true }
+
+    ProgramDownloadUrl:
+      type: object
+      required: [subscription_id, program_revision, url, expires_at]
+      properties:
+        subscription_id: { type: integer, format: int64, minimum: 1 }
+        program_revision: { type: integer, minimum: 0 }
+        url: { type: string, description: Short-lived signed URL issued by Storage. }
+        expires_at: { type: string, description: RFC 3339 UTC expiry. }
+
+    CoachSubscriptionPageResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/CoachSubscriptionPage' }
+    ProgramUploadResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/ProgramUpload' }
+    ProgramAssignmentResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/ProgramAssignment' }
+    ProgramDownloadUrlResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/ProgramDownloadUrl' }
 
     Subscription:
       type: object
