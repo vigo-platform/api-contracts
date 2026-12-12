@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Vigo – User Service
-  version: 1.8.0
+  version: 1.8.1
   description: |
     User profiles, coach marketplace profiles, coach plans, coach–athlete relations, and admin coach vetting.
 
@@ -268,10 +268,18 @@ paths:
           description: OK
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/TemporaryFileUrlResponse' }
+              schema: { $ref: '#/components/schemas/PlanDocumentUrlResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
+        '404':
+          description: |
+            `NOT_FOUND` when the plan does not exist, `PLAN_FILE_MISSING` when the plan
+            has no document.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500': { $ref: '#/components/responses/InternalError' }
 
   /api/v1/plans/{plan_id}/file:
     put:
@@ -295,11 +303,17 @@ paths:
           description: Attached
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/BaseResponse' }
+              schema: { $ref: '#/components/schemas/PlanDocumentAttachmentResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: '`PROGRAM_FILE_ALREADY_ASSIGNED`: the file is already used as a program file.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '500': { $ref: '#/components/responses/InternalError' }
 
   /api/v1/users/me/plans/{plan_id}/purchase:
     post:
@@ -434,10 +448,11 @@ paths:
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '429':
-          description: Upload capacity temporarily full
+          description: '`PROGRAM_UPLOAD_BUSY`: upload capacity temporarily full.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '503': { $ref: '#/components/responses/StorageUnavailable' }
 
   /api/v1/coaches/me/subscriptions/{subscription_id}/program:
     put:
@@ -469,6 +484,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/StorageUnavailable' }
 
   /api/v1/users/me/subscriptions/{subscription_id}/program/download-url:
     get:
@@ -492,6 +508,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/StorageUnavailable' }
 
   /api/v1/users/me/subscriptions:
     get:
@@ -1073,6 +1090,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/StorageUnavailable' }
 
     put:
       tags: [Coach (self)]
@@ -1097,11 +1115,12 @@ paths:
           description: Linked
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/CoachProfileImageResponse' }
+              schema: { $ref: '#/components/schemas/CoachProfileImageLinkResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
 
   /api/v1/coaches/me/certificates/{file_id}/download-url:
     get:
@@ -1129,6 +1148,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
 
   /internal/v1/users/{user_id}/summary:
     get:
@@ -1238,6 +1258,14 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
+    StorageUnavailable:
+      description: |
+        Storage could not serve the request (HTTP 503). `STORAGE_UNAVAILABLE` when the
+        internal service cannot be reached, `STORAGE_UNSUPPORTED` when the configured
+        backend cannot issue signed links.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
     InternalError:
       description: Unexpected internal server error (HTTP 500)
       content:
@@ -1344,7 +1372,7 @@ components:
         athlete_display_name: { type: string }
         plan_id: { type: integer, format: int64, minimum: 1 }
         plan_title: { type: string }
-        subscription_status: { type: string, enum: [ACTIVE, EXPIRED, CANCELLED] }
+        subscription_status: { type: string, enum: [PENDING_PAYMENT, ACTIVE, EXPIRED, CANCELLED] }
         starts_at: { type: string, format: date-time, nullable: true }
         ends_at: { type: string, format: date-time, nullable: true }
         delivery_status: { type: string, enum: [WAITING_FOR_PROGRAM, DELIVERED] }
@@ -1431,7 +1459,7 @@ components:
         amount: { type: integer, format: int64, minimum: 0, nullable: true, description: Saved amount in whole currency units. IRR amounts are in whole rials. }
         currency: { type: string, pattern: '^[A-Z]{3}$', nullable: true, example: IRR }
         durationDays: { type: integer, format: int32, minimum: 1, nullable: true }
-        status: { type: string, enum: [ACTIVE, EXPIRED, CANCELLED] }
+        status: { type: string, enum: [PENDING_PAYMENT, ACTIVE, EXPIRED, CANCELLED] }
         planArchived: { type: boolean }
         startsAt: { type: string, format: date-time, nullable: true }
         endsAt: { type: string, format: date-time, nullable: true }
@@ -1474,11 +1502,54 @@ components:
       allOf:
         - $ref: '#/components/schemas/CoachProfile'
         - type: object
+          description: |
+            Public coach card (`GET /api/v1/coaches/{coach_id}/card`). The profile
+            fields are camelCase; the price summary, the plan list and the image
+            URL are snake_case. Field names match the live response exactly.
+          required: [has_active_plan, plans, profile_image_url]
           properties:
+            has_active_plan:
+              type: boolean
+              description: Whether the coach has at least one buyable plan.
+            price:
+              type: integer
+              format: int64
+              nullable: true
+              description: Cheapest active plan price; null when the coach has no active plan.
+            compare_at_price: { type: integer, format: int64, nullable: true }
+            currency: { type: string, nullable: true, example: IRR }
+            plans:
+              type: array
+              description: Active, non-archived plans, ordered by display_order.
+              items: { $ref: '#/components/schemas/CoachCardPlan' }
             profile_image_url:
               type: string
               nullable: true
               description: Stable PUBLIC URL resolved from Storage; null when no image is set.
+    CoachCardPlan:
+      type: object
+      description: A plan embedded in the public coach card.
+      properties:
+        id: { type: integer, format: int64 }
+        title: { type: string }
+        summary: { type: string, nullable: true }
+        price: { type: integer, format: int64 }
+        compare_at_price: { type: integer, format: int64, nullable: true }
+        currency: { type: string, example: IRR }
+        duration_days: { type: integer }
+        is_recommended: { type: boolean }
+        display_order: { type: integer }
+        features:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: integer, format: int64 }
+              code: { type: string }
+              label: { type: string }
+        price_rial: { type: integer, format: int64, nullable: true }
+        compare_at_price_rial: { type: integer, format: int64, nullable: true }
+
     CoachCardResponse:
       allOf:
         - $ref: '#/components/schemas/BaseResponse'
@@ -1487,16 +1558,33 @@ components:
             data: { $ref: '#/components/schemas/CoachCard' }
     CoachProfileImage:
       type: object
-      required: [coach_id, profile_image_file_id]
+      required: [coach_id, profile_image_file_id, profile_image_url]
+      description: Result of the upload route; the link route returns `CoachProfileImageLink`.
       properties:
         coach_id: { type: integer, format: int64 }
         profile_image_file_id: { type: string, format: uuid }
+        profile_image_url:
+          type: string
+          description: Stable PUBLIC URL resolved from Storage for the file just uploaded.
     CoachProfileImageResponse:
       allOf:
         - $ref: '#/components/schemas/BaseResponse'
         - type: object
           properties:
             data: { $ref: '#/components/schemas/CoachProfileImage' }
+    CoachProfileImageLink:
+      type: object
+      required: [coach_id, profile_image_file_id]
+      description: Result of linking an already uploaded file; no URL is resolved.
+      properties:
+        coach_id: { type: integer, format: int64 }
+        profile_image_file_id: { type: string, format: uuid }
+    CoachProfileImageLinkResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/CoachProfileImageLink' }
     TemporaryFileUrl:
       type: object
       required: [file_id, url, expires_at]
@@ -1510,6 +1598,32 @@ components:
         - type: object
           properties:
             data: { $ref: '#/components/schemas/TemporaryFileUrl' }
+
+    PlanDocumentUrl:
+      type: object
+      required: [plan_id, url, expires_at]
+      properties:
+        plan_id: { type: integer, format: int64 }
+        url: { type: string, description: Short-lived signed URL issued by Storage. }
+        expires_at: { type: string, description: RFC 3339 UTC expiry, about 10 minutes ahead. }
+    PlanDocumentUrlResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/PlanDocumentUrl' }
+    PlanDocumentAttachment:
+      type: object
+      required: [plan_id, file_id]
+      properties:
+        plan_id: { type: integer, format: int64 }
+        file_id: { type: string, format: uuid }
+    PlanDocumentAttachmentResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/PlanDocumentAttachment' }
 
     CoachApplicationRequest:
       type: object
@@ -1742,24 +1856,40 @@ components:
           items: { type: string, pattern: '^/api/v1/media/[0-9a-fA-F-]{36}$' }
 
     CoachProfile:
-      allOf:
-        - $ref: '#/components/schemas/CoachProfileRequest'
-        - type: object
-          required: [coach_id]
-          properties:
-            coach_id: { type: string, format: uuid, description: 'Same value as the coach user_id' }
-            avatar_url: { type: string, nullable: true }
-            status:
-              allOf: [{ $ref: '#/components/schemas/CoachStatus' }]
-              description: Returned only to the owner and to admins.
-            rejection_reason:
-              type: string
-              nullable: true
-              description: Returned only to the owner and to admins.
-            min_plan_price: { type: integer, format: int64, nullable: true }
-            active_athletes_count: { type: integer }
-            created_at: { type: string, format: date-time }
-            updated_at: { type: string, format: date-time }
+      type: object
+      description: |
+        Coach profile as returned by the API. Response field names are camelCase,
+        while request bodies (`CoachProfileRequest`) stay snake_case.
+      required: [coachId, displayName, bio, specialties, experienceYears]
+      properties:
+        coachId: { type: integer, format: int64, description: The coach `user_id`. }
+        displayName: { type: string, minLength: 2, maxLength: 60 }
+        headline: { type: string, nullable: true, maxLength: 120 }
+        bio: { type: string }
+        specialties: { type: array, items: { type: string } }
+        experienceYears: { type: integer, minimum: 0, maximum: 60 }
+        certifications:
+          type: array
+          items:
+            type: object
+            properties:
+              title: { type: string }
+              issuer: { type: string }
+              year: { type: integer }
+        instagramHandle: { type: string, nullable: true }
+        resultImageUrls: { type: array, items: { type: string } }
+        avatarUrl: { type: string, nullable: true }
+        minPlanPrice: { type: integer, format: int64, nullable: true }
+        activeAthletesCount: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        status:
+          allOf: [{ $ref: '#/components/schemas/CoachStatus' }]
+          description: Returned only to the owner and to admins.
+        rejectionReason:
+          type: string
+          nullable: true
+          description: Returned only to the owner and to admins.
 
     CoachPage:
       allOf:
