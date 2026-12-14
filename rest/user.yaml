@@ -46,7 +46,6 @@ tags:
   - name: Coach (public)
   - name: Coach (self)
   - name: Plans
-  - name: Relations
   - name: Admin
   - name: Plans (catalogue)
   - name: Athlete checkout
@@ -371,6 +370,9 @@ paths:
           description: |
             - `PURCHASE_KEY_REUSED`: The athlete already used this UUID for a different plan.
             - `PLAN_PURCHASE_ALREADY_OPEN`: The athlete already has an active subscription to this plan.
+            - `ATHLETE_HAS_ACTIVE_COACH`: The athlete already holds a live subscription with a
+              different coach. An athlete may have only one active coach; several plans from the
+              same coach are allowed.
             - `PLAN_ARCHIVED` or `PLAN_INACTIVE`: The plan is unavailable for new purchases.
             - `ORDER_PRECONDITION` or `ORDER_QUOTE_CONFLICT`: Order rejected creation.
             - `INVALID_STATE`: The request conflicts with stored data.
@@ -398,6 +400,11 @@ paths:
         Lists the coach's subscriptions so the coach can see which athlete is
         waiting for a program. `deliveryStatus` is `WAITING_FOR_PROGRAM` or
         `DELIVERED`. Newest first.
+
+        This is also the coach's athlete list: a plan subscription is the
+        coach-athlete relationship, so every athlete the coach works with appears
+        here with the plan and the delivery state. An athlete is limited to one
+        active coach, so the same athlete never appears under two coaches.
       operationId: listCoachSubscriptions
       security: [{ bearerAuth: [] }]
       parameters:
@@ -742,48 +749,6 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '500': { $ref: '#/components/responses/InternalError' }
-
-  /api/v1/coaches/me/athletes:
-    get:
-      tags: [Relations]
-      summary: My athletes (COACH)
-      operationId: listMyAthletes
-      parameters:
-        - { $ref: '#/components/parameters/UserIdHeader' }
-        - { $ref: '#/components/parameters/UserRoleHeader' }
-        - { $ref: '#/components/parameters/Page' }
-        - { $ref: '#/components/parameters/Size' }
-        - { name: status, in: query, schema: { $ref: '#/components/schemas/RelationStatus' } }
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/RelationPageResponse' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '500': { $ref: '#/components/responses/InternalError' }
-
-  /api/v1/athletes/me/coaches:
-    get:
-      tags: [Relations]
-      summary: My coaches (ATHLETE)
-      operationId: listMyCoaches
-      parameters:
-        - { $ref: '#/components/parameters/UserIdHeader' }
-        - { $ref: '#/components/parameters/UserRoleHeader' }
-        - { name: status, in: query, schema: { $ref: '#/components/schemas/RelationStatus' } }
-      responses:
-        '200':
-          description: OK
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/RelationListResponse' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
 
   /api/v1/admin/coaches:
@@ -1321,7 +1286,6 @@ components:
     Role: { type: string, enum: [ATHLETE, COACH, ADMIN] }
     UserStatus: { type: string, enum: [ACTIVE, SUSPENDED] }
     CoachStatus: { type: string, enum: [PENDING, APPROVED, REJECTED] }
-    RelationStatus: { type: string, enum: [ACTIVE, EXPIRED] }
     PlanStatus: { type: string, enum: [ACTIVE, ARCHIVED] }
     Gender: { type: string, enum: [MALE, FEMALE, OTHER] }
     PlanInclude: { type: string, enum: [WORKOUT, NUTRITION, SUPPLEMENT, CHAT_SUPPORT] }
@@ -1805,7 +1769,8 @@ components:
         avatar_url:
           type: string
           nullable: true
-          description: URL returned by Storage `POST /api/v1/media/images` (purpose AVATAR).
+          maxLength: 500
+          description: Absolute HTTPS image URL chosen by the user. There is no public media upload route; Storage is never reachable by clients.
         birth_date: { type: string, format: date, nullable: true }
         gender: { $ref: '#/components/schemas/Gender' }
         role: { $ref: '#/components/schemas/Role' }
@@ -1821,7 +1786,9 @@ components:
         avatar_url:
           type: string
           nullable: true
-          pattern: '^/api/v1/media/[0-9a-fA-F-]{36}$'
+          maxLength: 500
+          pattern: '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/\S*)?$'
+          description: Absolute HTTPS image URL. Omit or send null to clear it.
         birth_date: { type: string, format: date, nullable: true }
         gender: { $ref: '#/components/schemas/Gender' }
 
@@ -1852,8 +1819,8 @@ components:
         result_image_urls:
           type: array
           maxItems: 12
-          description: URLs returned by Storage `POST /api/v1/media/images` (purpose RESULT).
-          items: { type: string, pattern: '^/api/v1/media/[0-9a-fA-F-]{36}$' }
+          description: Absolute HTTPS URLs of result images.
+          items: { type: string, maxLength: 500, pattern: '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/\S*)?$' }
 
     CoachProfile:
       type: object
@@ -1934,30 +1901,6 @@ components:
             created_at: { type: string, format: date-time }
             updated_at: { type: string, format: date-time }
 
-    Relation:
-      type: object
-      description: Read model built from the `subscription.events` topic. `relation_id` equals the subscription id.
-      properties:
-        relation_id: { type: string, format: uuid }
-        coach_id: { type: string, format: uuid }
-        coach_name: { type: string }
-        athlete_id: { type: string, format: uuid }
-        athlete_name: { type: string }
-        plan_id: { type: string, format: uuid }
-        plan_title: { type: string }
-        starts_at: { type: string, format: date-time }
-        ends_at: { type: string, format: date-time }
-        status: { $ref: '#/components/schemas/RelationStatus' }
-
-    RelationPage:
-      allOf:
-        - $ref: '#/components/schemas/PageMeta'
-        - type: object
-          properties:
-            content:
-              type: array
-              items: { $ref: '#/components/schemas/Relation' }
-
     UserProfileResponse:
       allOf:
         - $ref: '#/components/schemas/BaseResponse'
@@ -2001,22 +1944,6 @@ components:
             data:
               type: array
               items: { $ref: '#/components/schemas/Plan' }
-
-    RelationPageResponse:
-      allOf:
-        - $ref: '#/components/schemas/BaseResponse'
-        - type: object
-          properties:
-            data: { $ref: '#/components/schemas/RelationPage' }
-
-    RelationListResponse:
-      allOf:
-        - $ref: '#/components/schemas/BaseResponse'
-        - type: object
-          properties:
-            data:
-              type: array
-              items: { $ref: '#/components/schemas/Relation' }
 
     UserSummaryResponse:
       allOf:

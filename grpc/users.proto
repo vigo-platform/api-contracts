@@ -118,7 +118,9 @@ service UserService {
   // Errors:
   // INVALID_ARGUMENT: Nonpositive ID or missing, invalid or future settled_at.
   // NOT_FOUND: No purchase matches purchase_reference.
-  // FAILED_PRECONDITION: Purchase is bound to another order or subscription is cancelled.
+  // FAILED_PRECONDITION: Purchase is bound to another order, subscription is cancelled,
+  //   or the athlete already holds a live subscription with a different coach
+  //   (single active coach policy).
   // PERMISSION_DENIED: Caller identity is not authorized for this RPC.
   rpc ActivatePlanSubscription (ActivatePlanSubscriptionRequest)
       returns (google.protobuf.Empty);
