@@ -124,6 +124,40 @@ service UserService {
   // PERMISSION_DENIED: Caller identity is not authorized for this RPC.
   rpc ActivatePlanSubscription (ActivatePlanSubscriptionRequest)
       returns (google.protobuf.Empty);
+
+  // Auth only: checks the normalized email, code and current invitation state.
+  // Read-only: does not consume, reserve or accept the invitation, or create/link
+  // any account. Auth must verify email ownership with OTP before completion.
+  //
+  // Errors:
+  // INVALID_ARGUMENT: Missing or malformed email or code.
+  // NOT_FOUND: No valid pending, unexpired invitation matches the email and code.
+  // PERMISSION_DENIED: Caller identity is not Auth.
+  rpc ValidateAthleteInvitation (ValidateAthleteInvitationRequest)
+      returns (ValidateAthleteInvitationResponse);
+
+  // Auth only: completes an invitation after Auth verifies email ownership and
+  // supplies the appropriate account proof. User revalidates the invitation,
+  // generation, expiry, email, roster entry and account eligibility, then creates
+  // or links the account, marks the invitation accepted and persists the
+  // idempotency result atomically in one transaction.
+  //
+  // Repeating the same completion_id with the same logical request returns the
+  // original committed response, even after expiry or acceptance. Concurrent
+  // calls cannot create duplicate accounts, links or acceptance side effects.
+  // Auth retries ambiguous transport failures with the identical request.
+  //
+  // Errors:
+  // INVALID_ARGUMENT: Missing/invalid fields or account proof.
+  // NOT_FOUND: Invitation or specified account does not exist.
+  // ALREADY_EXISTS: Completion ID reused with different input or new-account
+  //                 creation conflicts with an existing account.
+  // FAILED_PRECONDITION: Invitation no longer pending, expired, wrong generation
+  //                      or email, or roster/account is not eligible.
+  // ABORTED: Existing account credential version changed; reauthenticate.
+  // PERMISSION_DENIED: Caller identity is not Auth.
+  rpc CompleteAthleteInvitation (CompleteAthleteInvitationRequest)
+      returns (CompleteAthleteInvitationResponse);
 }
 
 
@@ -316,4 +350,77 @@ message ActivatePlanSubscriptionRequest {
 
   // Required actual payment settlement time. Must be valid and in the past or present.
   google.protobuf.Timestamp settled_at = 3;
+}
+
+
+// =====================================
+//         ATHLETE INVITATION ACCEPTANCE
+// =====================================
+
+message ValidateAthleteInvitationRequest {
+  // Required, non-empty, valid email; normalized consistently with User.
+  string email = 1;
+
+  // Required invitation code (not an OTP); sensitive and never logged.
+  string code = 2;
+}
+
+message ValidateAthleteInvitationResponse {
+  // Stable invitation and coach-athlete roster entry identifiers.
+  int64 invitation_id = 1;
+  int64 athlete_id = 2;
+
+  // Positive current issuance generation; changes when the code is reissued.
+  int64 generation = 3;
+
+  // Canonical email bound to the invitation.
+  string email = 4;
+
+  // Required expiration timestamp of this generation.
+  google.protobuf.Timestamp expires_at = 5;
+}
+
+message CompleteAthleteInvitationRequest {
+  // Required positive ID and generation returned by validation.
+  int64 invitation_id = 1;
+  int64 generation = 2;
+
+  // Required canonical email from validation, verified by Auth through OTP.
+  string email = 3;
+
+  // Required, non-empty unique identifier for this logical completion.
+  // Auth generates it once and reuses it with identical input on retries.
+  string completion_id = 4;
+
+  message ExistingAccountProof {
+    // Required positive ID of the account whose password Auth verified.
+    int64 user_id = 1;
+
+    // Required positive credential version observed during verification.
+    // User compares it atomically; mismatches return ABORTED.
+    int64 credential_version = 2;
+  }
+
+  // Exactly one alternative is required by the service; an unset oneof is invalid.
+  oneof account_proof {
+    // Complete encoded password hash produced by Auth after password policy
+    // validation. User stores it unchanged; never send or log raw passwords.
+    string new_password_hash = 5;
+
+    // Auth has verified the existing account password and any required 2FA.
+    // User must match its current email, identity and credential version.
+    ExistingAccountProof existing_account = 6;
+  }
+}
+
+message CompleteAthleteInvitationResponse {
+  // Positive ID of the created or linked account.
+  int64 user_id = 1;
+
+  // Positive ID of the pre-existing coach-athlete roster entry.
+  int64 athlete_id = 2;
+
+  // True if this completion created a new account; false if linked an existing
+  // one. Idempotent replays preserve the original value.
+  bool account_created = 3;
 }

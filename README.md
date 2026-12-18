@@ -317,6 +317,121 @@ factor selection, secrets, OTPs, and verification remain outside this field.
 Existing field numbers and RPC signatures are unchanged. This additive change
 is released with tag `grpc/users/v3.1.0`.
 
+### Athlete invitation acceptance (3.2.0)
+
+The additive `users-grpc-contract:3.2.0` release introduces two RPCs on the
+existing `vigo.user.v1.UserService`. All previous RPCs, message fields,
+field numbers, reserved numbers/names, and package names remain unchanged.
+
+Both endpoints are internal and **Auth-only**. User must authenticate the
+service caller (production mTLS with the configured Auth identity) and enforce
+per-RPC authorization; Order and other callers must be rejected. Protobuf
+does not enforce identity, OTP proof, transactions, or idempotency by itself.
+Auth owns password validation and verification, email OTP, required second
+factors, and acceptance session state. Invitation codes, OTPs, password hashes,
+and sensitive proof data must never be logged.
+
+#### ValidateAthleteInvitation
+
+| Request field | Type | Field number |
+| --- | --- | --- |
+| `email` | string | 1 |
+| `code` | string | 2 |
+
+| Response field | Type | Field number |
+| --- | --- | --- |
+| `invitation_id` | int64 | 1 |
+| `athlete_id` | int64 | 2 |
+| `generation` | int64 | 3 |
+| `email` | string | 4 |
+| `expires_at` | google.protobuf.Timestamp | 5 |
+
+User validates the normalized email and invitation code against the current
+pending, unexpired invitation. The response identifies the existing coach-athlete
+roster entry and the current issuance generation. This is a read-only check:
+it must not consume/reserve the invitation, create an account, change the
+acceptance status, or link the athlete. A subsequent resend, revocation,
+expiration, or acceptance can make the validated generation unusable.
+
+#### CompleteAthleteInvitation
+
+| Request field | Type | Field number |
+| --- | --- | --- |
+| `invitation_id` | int64 | 1 |
+| `generation` | int64 | 2 |
+| `email` | string | 3 |
+| `completion_id` | string | 4 |
+| `new_password_hash` (oneof account_proof) | string | 5 |
+| `existing_account` (oneof account_proof) | ExistingAccountProof | 6 |
+
+`ExistingAccountProof` contains `user_id` (int64, field 1) and
+`credential_version` (int64, field 2). Exactly one proof is required;
+an unset oneof must be rejected. All IDs, generations and credential versions
+must be positive. The completion ID must be non-empty.
+
+| Response field | Type | Field number |
+| --- | --- | --- |
+| `user_id` | int64 | 1 |
+| `athlete_id` | int64 | 2 |
+| `account_created` | bool | 3 |
+
+1. Auth validates the invitation and verifies ownership of its returned email
+   using OTP. It binds the verified session to the invitation ID, generation,
+   and canonical email.
+2. For a new account, Auth validates the chosen password and produces its
+   complete encoded hash. For an existing account, Auth verifies its password
+   and any required 2FA, then supplies the verified account ID and observed
+   credential version. Auth must not send a raw password.
+3. Auth generates a unique `completion_id` once for the logical operation,
+   then calls completion with the session's invitation data and exactly one proof.
+4. User revalidates the invitation ID, generation, canonical email, pending
+   status and expiry, eligibility of the roster entry and account, and any
+   current uniqueness constraints. For an existing account, it checks that the
+   account matches the email and that its credential version is still current.
+   New-account creation uses the existing roster data and server-assigned
+   roles/status; User stores the supplied encoded hash unchanged.
+5. The account creation or existing-account link, invitation acceptance, and
+   durable idempotency result must commit together in one database transaction.
+   A failure rolls back the entire operation. Neither validating the invitation
+   nor verifying OTP alone performs the completion.
+
+**Idempotency:** User stores the successful result for a completion ID, bound
+to the original request (including invitation/generation, email, proof case
+and proof identity). Reusing the same ID with identical input returns that
+result before checking whether the invitation is still pending or unexpired,
+preserving `account_created`. Reusing the ID with different input returns
+`ALREADY_EXISTS`. A different completion ID cannot consume an already accepted
+invitation again. Concurrent completions must be serialized or protected by
+transactional constraints so no duplicate account, roster link or acceptance
+side effect occurs. Do not retain or log sensitive proof material unnecessarily;
+a secure request fingerprint can be used for equality checks. Auth retains the
+original request (including the original encoded hash, not a freshly salted
+hash) securely for retries after `UNAVAILABLE` or `DEADLINE_EXCEEDED`.
+
+| gRPC status | Meaning |
+| --- | --- |
+| `INVALID_ARGUMENT` | Missing or malformed required fields or missing proof. |
+| `NOT_FOUND` | Validate: no matching valid invitation. Complete: invitation or specified account does not exist. |
+| `FAILED_PRECONDITION` | Complete: stale generation, expired/revoked/accepted invitation, email mismatch, or an ineligible account/roster entry. |
+| `ALREADY_EXISTS` | Completion ID reused with different input, or account creation conflicts with an existing account. |
+| `ABORTED` | Existing account credential version changed; Auth must reauthenticate before a new completion attempt. |
+| `PERMISSION_DENIED` | Caller is not authorized as Auth. |
+
+#### Release and deployment
+
+This is a backward-compatible minor release. Older clients can continue calling
+existing methods. Deploy User's implementations and Auth-only authorization before
+Auth uses the new methods; older User servers return `UNIMPLEMENTED` for them.
+
+```bash
+python3 scripts/grpc_release.py prepare --contract users --version 3.2.0
+./mvnw -f target/grpc/users/pom.xml clean verify
+python3 scripts/grpc_release.py resolve --tag grpc/users/v3.2.0
+```
+
+Maven coordinate: `ir.vigoapp.contracts:users-grpc-contract:3.2.0`.
+Release tag: `grpc/users/v3.2.0` (create after committing the updated contract).
+
 ### Contract versioning
 
 Each Proto has independent `MAJOR.MINOR.PATCH` artifact versions:
