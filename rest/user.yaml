@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Vigo – User Service
-  version: 1.8.1
+  version: 1.9.0
   description: |
     User profiles, coach marketplace profiles, coach plans, coach–athlete relations, and admin coach vetting.
 
@@ -1130,6 +1130,468 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
 
+  # Athlete assessment (SCRUM-155 through SCRUM-158)
+  /api/v1/users/me/subscriptions/{subscription_id}/assessment:
+    parameters:
+    - name: subscription_id
+      in: path
+      required: true
+      description: Use subscriptionId from the matching active purchase. Never a roster ID, order ID or plan ID.
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+      example: 701
+    get:
+      tags:
+      - Athlete checkout
+      operationId: readMyAssessment
+      summary: Read or resume my assessment (ATHLETE)
+      description: Own live subscription with a purchase snapshot. Display the returned questions in order. No GET write. The purchase-time selection is immutable for form version 1. Only a paid active subscription within its access window is eligible. Purchases made before capture was enabled have no snapshot (409 ASSESSMENT_SCOPE_UNAVAILABLE). Invitation-only relationships are not eligible. The feature is disabled by default; clients must not assume these routes are deployed.
+      responses:
+        '200':
+          description: Current assessment
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                - no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentResponse'
+              examples:
+                get:
+                  $ref: '#/components/examples/AssessmentNotStarted'
+                draft:
+                  $ref: '#/components/examples/AssessmentDraft'
+                submitted:
+                  $ref: '#/components/examples/AssessmentSubmitted'
+        '400':
+          description: Invalid body or identifier
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentErrorResponse'
+              examples:
+                badId:
+                  value:
+                    success: false
+                    code: VALIDATION_FAILED
+                    message: Validation failed
+                    messageFa: پاسخ‌ها را بررسی کن
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                - no-store
+        '401':
+          description: Missing or invalid access token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentErrorResponse'
+              examples:
+                unauthorized:
+                  value:
+                    success: false
+                    code: UNAUTHORIZED
+                    message: Authentication required
+                    messageFa: احراز هویت لازم است
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+        '403':
+          description: Role denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentErrorResponse'
+              examples:
+                role:
+                  value:
+                    success: false
+                    code: FORBIDDEN
+                    message: Access denied
+                    messageFa: دسترسی مجاز نیست
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+        '404':
+          description: Not owned or no visible submission
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentErrorResponse'
+              examples:
+                hidden:
+                  value:
+                    success: false
+                    code: NOT_FOUND
+                    message: Resource not found
+                    messageFa: منبع یافت نشد
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                - no-store
+        '409':
+          description: Reload before editing. A missing snapshot requires support, not a client-generated form.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentErrorResponse'
+              examples:
+                SUBSCRIPTION_NOT_ACTIVE:
+                  value:
+                    success: false
+                    code: SUBSCRIPTION_NOT_ACTIVE
+                    message: Assessment state conflict
+                    messageFa: وضعیت ارزیابی تغییر کرده است
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+                ASSESSMENT_SCOPE_UNAVAILABLE:
+                  value:
+                    success: false
+                    code: ASSESSMENT_SCOPE_UNAVAILABLE
+                    message: Assessment state conflict
+                    messageFa: وضعیت ارزیابی تغییر کرده است
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                - no-store
+        '500':
+          $ref: '#/components/responses/InternalError'
+      security:
+      - bearerAuth: []
+    put:
+      tags:
+      - Athlete checkout
+      operationId: replaceMyAssessment
+      summary: Replace a draft or submit the full assessment (ATHLETE)
+      description: Replace the entire answer set. SAVE_DRAFT is private and partial. SUBMIT requires explicit consent and all required answers. Edit by resubmitting at the latest revision. Identical immediate retries are safe. Send application/json; maximum request body is 8192 bytes (8 KiB), including whitespace. Invalid media type, malformed or duplicate-key JSON, trailing tokens and oversized requests return HTTP 400 VALIDATION_FAILED. Use current expectedRevision; an immediately retried identical save is idempotent.
+      responses:
+        '200':
+          description: Current assessment
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                - no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentResponse'
+              examples:
+                draft:
+                  $ref: '#/components/examples/AssessmentDraft'
+                submitted:
+                  $ref: '#/components/examples/AssessmentSubmitted'
+        '400':
+          description: Invalid body or identifier, missing consent/required answers, invalid choice, malformed JSON, unsupported content type or body exceeding 8192 bytes. Field issues may be null.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentErrorResponse'
+              examples:
+                incomplete:
+                  value:
+                    success: false
+                    code: VALIDATION_FAILED
+                    message: Validation failed
+                    messageFa: پاسخ‌ها را بررسی کن
+                    data:
+                    - field: answers.experience
+                      code: REQUIRED
+                    - field: answers.limitations
+                      code: REQUIRED
+                    - field: answers.trainingDays
+                      code: REQUIRED
+                    - field: answers.homeEquipment
+                      code: REQUIRED
+                    timestamp: '2026-12-17T12:01:00Z'
+                malformedOrOversized:
+                  value:
+                    success: false
+                    code: VALIDATION_FAILED
+                    message: Validation failed
+                    messageFa: پاسخ‌ها را بررسی کن
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                - no-store
+        '401':
+          description: Missing or invalid access token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentErrorResponse'
+              examples:
+                unauthorized:
+                  value:
+                    success: false
+                    code: UNAUTHORIZED
+                    message: Authentication required
+                    messageFa: احراز هویت لازم است
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+        '403':
+          description: Role denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentErrorResponse'
+              examples:
+                role:
+                  value:
+                    success: false
+                    code: FORBIDDEN
+                    message: Access denied
+                    messageFa: دسترسی مجاز نیست
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+        '404':
+          description: Not owned or no visible submission
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentErrorResponse'
+              examples:
+                hidden:
+                  value:
+                    success: false
+                    code: NOT_FOUND
+                    message: Resource not found
+                    messageFa: منبع یافت نشد
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                - no-store
+        '409':
+          description: Reload before editing. A missing snapshot requires support, not a client-generated form.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentErrorResponse'
+              examples:
+                SUBSCRIPTION_NOT_ACTIVE:
+                  value:
+                    success: false
+                    code: SUBSCRIPTION_NOT_ACTIVE
+                    message: Assessment state conflict
+                    messageFa: وضعیت ارزیابی تغییر کرده است
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+                ASSESSMENT_SCOPE_UNAVAILABLE:
+                  value:
+                    success: false
+                    code: ASSESSMENT_SCOPE_UNAVAILABLE
+                    message: Assessment state conflict
+                    messageFa: وضعیت ارزیابی تغییر کرده است
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+                ASSESSMENT_REVISION_CONFLICT:
+                  value:
+                    success: false
+                    code: ASSESSMENT_REVISION_CONFLICT
+                    message: Assessment state conflict
+                    messageFa: وضعیت ارزیابی تغییر کرده است
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+                FORM_VERSION_CONFLICT:
+                  value:
+                    success: false
+                    code: FORM_VERSION_CONFLICT
+                    message: Assessment state conflict
+                    messageFa: وضعیت ارزیابی تغییر کرده است
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+                ALREADY_SUBMITTED:
+                  value:
+                    success: false
+                    code: ALREADY_SUBMITTED
+                    message: Assessment state conflict
+                    messageFa: وضعیت ارزیابی تغییر کرده است
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                - no-store
+        '500':
+          $ref: '#/components/responses/InternalError'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AssessmentSaveRequest'
+            examples:
+              draftRequest:
+                value:
+                  action: SAVE_DRAFT
+                  formVersion: 1
+                  answers:
+                    primaryGoal: GENERAL_FITNESS
+                  shareWithCoach: false
+                  expectedRevision: 0
+              submitRequest:
+                value:
+                  action: SUBMIT
+                  formVersion: 1
+                  answers:
+                    primaryGoal: GENERAL_FITNESS
+                    experience: BEGINNER
+                    limitations: SKIP
+                    trainingDays: 3
+                    homeEquipment: BASIC
+                  shareWithCoach: true
+                  expectedRevision: 1
+              editRequest:
+                value:
+                  action: SUBMIT
+                  formVersion: 1
+                  answers:
+                    primaryGoal: STRENGTH
+                    experience: BEGINNER
+                    limitations: SKIP
+                    trainingDays: 3
+                    homeEquipment: BASIC
+                  shareWithCoach: true
+                  expectedRevision: 2
+        description: Maximum 8192 bytes. All five top-level members are required. No extra fields; do not send athlete ID or coach ID.
+      security:
+      - bearerAuth: []
+  /api/v1/coaches/me/subscriptions/{subscription_id}/assessment:
+    parameters:
+    - name: subscription_id
+      in: path
+      required: true
+      description: Use subscriptionId from the matching active purchase. Never a roster ID, order ID or plan ID.
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+      example: 701
+    get:
+      tags:
+      - Coach (self)
+      operationId: readSubmittedAssessment
+      summary: Read the athlete’s submitted assessment (COACH)
+      description: Only the approved coach owning that live subscription. Missing, inaccessible, draft or expired records return 404. Only the assigned, approved coach of the active subscription can read the last submitted revision. A missing, private, inactive or non-owned assessment is 404. This endpoint is disabled by default until the feature is enabled.
+      responses:
+        '200':
+          description: Current assessment
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                - no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentResponse'
+              examples:
+                submitted:
+                  $ref: '#/components/examples/AssessmentSubmitted'
+        '400':
+          description: Invalid body or identifier
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentErrorResponse'
+              examples:
+                badId:
+                  value:
+                    success: false
+                    code: VALIDATION_FAILED
+                    message: Validation failed
+                    messageFa: پاسخ‌ها را بررسی کن
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                - no-store
+        '401':
+          description: Missing or invalid access token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentErrorResponse'
+              examples:
+                unauthorized:
+                  value:
+                    success: false
+                    code: UNAUTHORIZED
+                    message: Authentication required
+                    messageFa: احراز هویت لازم است
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+        '403':
+          description: Role denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentErrorResponse'
+              examples:
+                role:
+                  value:
+                    success: false
+                    code: FORBIDDEN
+                    message: Access denied
+                    messageFa: دسترسی مجاز نیست
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+        '404':
+          description: Not owned or no visible submission
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssessmentErrorResponse'
+              examples:
+                hidden:
+                  value:
+                    success: false
+                    code: NOT_FOUND
+                    message: Resource not found
+                    messageFa: منبع یافت نشد
+                    data: null
+                    timestamp: '2026-12-17T12:00:00Z'
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                - no-store
+        '500':
+          $ref: '#/components/responses/InternalError'
+      security:
+      - bearerAuth: []
+
 components:
   securitySchemes:
     bearerAuth:
@@ -1236,6 +1698,365 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  examples:
+    AssessmentNotStarted:
+      value:
+        success: true
+        code: SUCCESS
+        message: Operation successful
+        messageFa: عملیات موفق بود
+        data:
+          subscriptionId: 701
+          formVersion: 1
+          status: NOT_STARTED
+          revision: 0
+          submittedAt: null
+          requiredCount: 5
+          answeredRequiredCount: 0
+          questions:
+          - code: primaryGoal
+            labelFa: هدف اصلی‌ات چیست؟
+            labelEn: What is your main goal?
+            type: SINGLE_SELECT
+            required: true
+            options:
+            - code: GENERAL_FITNESS
+              labelFa: آمادگی عمومی
+              labelEn: General fitness
+            - code: STRENGTH
+              labelFa: افزایش قدرت
+              labelEn: Strength
+            - code: MUSCLE_GAIN
+              labelFa: افزایش عضله
+              labelEn: Muscle gain
+            - code: FAT_LOSS
+              labelFa: کاهش چربی
+              labelEn: Fat loss
+            - code: OTHER
+              labelFa: هدف دیگری دارم
+              labelEn: Other
+            min: null
+            max: null
+          - code: experience
+            labelFa: تجربهٔ تمرینت چقدر است؟
+            labelEn: How experienced are you?
+            type: SINGLE_SELECT
+            required: true
+            options:
+            - code: BEGINNER
+              labelFa: تازه‌کار
+              labelEn: Beginner
+            - code: INTERMEDIATE
+              labelFa: متوسط
+              labelEn: Intermediate
+            - code: ADVANCED
+              labelFa: پیشرفته
+              labelEn: Advanced
+            min: null
+            max: null
+          - code: limitations
+            labelFa: برای محدودیت‌های جسمی یا سلامتی نیاز به هماهنگی داری؟
+            labelEn: Would you like to discuss any health or physical restrictions?
+            type: SINGLE_SELECT
+            required: true
+            options:
+            - code: 'NO'
+              labelFa: خیر
+              labelEn: 'No'
+            - code: DISCUSS_PRIVATELY
+              labelFa: بله، خصوصی با مربی صحبت می‌کنم
+              labelEn: Discuss privately
+            - code: SKIP
+              labelFa: ترجیح می‌دهم پاسخ ندهم
+              labelEn: Prefer not to answer
+            min: null
+            max: null
+          - code: trainingDays
+            labelFa: چند روز در هفته می‌توانی تمرین کنی؟
+            labelEn: How many days a week can you train?
+            type: INTEGER
+            required: true
+            options: []
+            min: 1
+            max: 7
+          - code: homeEquipment
+            labelFa: در خانه چه تجهیزاتی داری؟
+            labelEn: What equipment do you have at home?
+            type: SINGLE_SELECT
+            required: true
+            options:
+            - code: NONE
+              labelFa: بدون تجهیزات
+              labelEn: None
+            - code: BASIC
+              labelFa: تجهیزات پایه
+              labelEn: Basic equipment
+            - code: ADVANCED
+              labelFa: تجهیزات کامل
+              labelEn: Full equipment
+            min: null
+            max: null
+          - code: progressFocus
+            labelFa: برای پیگیری پیشرفت چه چیزی برایت مهم‌تر است؟
+            labelEn: What would you like to track?
+            type: SINGLE_SELECT
+            required: false
+            options:
+            - code: CONSISTENCY
+              labelFa: استمرار
+              labelEn: Consistency
+            - code: PERFORMANCE
+              labelFa: عملکرد
+              labelEn: Performance
+            - code: WELLBEING
+              labelFa: حس و حال عمومی
+              labelEn: Wellbeing
+            min: null
+            max: null
+          answers: {}
+        timestamp: '2026-12-17T12:00:00Z'
+      summary: Not started
+    AssessmentDraft:
+      value:
+        success: true
+        code: SUCCESS
+        message: Operation successful
+        messageFa: عملیات موفق بود
+        data:
+          subscriptionId: 701
+          formVersion: 1
+          status: DRAFT
+          revision: 1
+          submittedAt: null
+          requiredCount: 5
+          answeredRequiredCount: 1
+          questions:
+          - code: primaryGoal
+            labelFa: هدف اصلی‌ات چیست؟
+            labelEn: What is your main goal?
+            type: SINGLE_SELECT
+            required: true
+            options:
+            - code: GENERAL_FITNESS
+              labelFa: آمادگی عمومی
+              labelEn: General fitness
+            - code: STRENGTH
+              labelFa: افزایش قدرت
+              labelEn: Strength
+            - code: MUSCLE_GAIN
+              labelFa: افزایش عضله
+              labelEn: Muscle gain
+            - code: FAT_LOSS
+              labelFa: کاهش چربی
+              labelEn: Fat loss
+            - code: OTHER
+              labelFa: هدف دیگری دارم
+              labelEn: Other
+            min: null
+            max: null
+          - code: experience
+            labelFa: تجربهٔ تمرینت چقدر است؟
+            labelEn: How experienced are you?
+            type: SINGLE_SELECT
+            required: true
+            options:
+            - code: BEGINNER
+              labelFa: تازه‌کار
+              labelEn: Beginner
+            - code: INTERMEDIATE
+              labelFa: متوسط
+              labelEn: Intermediate
+            - code: ADVANCED
+              labelFa: پیشرفته
+              labelEn: Advanced
+            min: null
+            max: null
+          - code: limitations
+            labelFa: برای محدودیت‌های جسمی یا سلامتی نیاز به هماهنگی داری؟
+            labelEn: Would you like to discuss any health or physical restrictions?
+            type: SINGLE_SELECT
+            required: true
+            options:
+            - code: 'NO'
+              labelFa: خیر
+              labelEn: 'No'
+            - code: DISCUSS_PRIVATELY
+              labelFa: بله، خصوصی با مربی صحبت می‌کنم
+              labelEn: Discuss privately
+            - code: SKIP
+              labelFa: ترجیح می‌دهم پاسخ ندهم
+              labelEn: Prefer not to answer
+            min: null
+            max: null
+          - code: trainingDays
+            labelFa: چند روز در هفته می‌توانی تمرین کنی؟
+            labelEn: How many days a week can you train?
+            type: INTEGER
+            required: true
+            options: []
+            min: 1
+            max: 7
+          - code: homeEquipment
+            labelFa: در خانه چه تجهیزاتی داری؟
+            labelEn: What equipment do you have at home?
+            type: SINGLE_SELECT
+            required: true
+            options:
+            - code: NONE
+              labelFa: بدون تجهیزات
+              labelEn: None
+            - code: BASIC
+              labelFa: تجهیزات پایه
+              labelEn: Basic equipment
+            - code: ADVANCED
+              labelFa: تجهیزات کامل
+              labelEn: Full equipment
+            min: null
+            max: null
+          - code: progressFocus
+            labelFa: برای پیگیری پیشرفت چه چیزی برایت مهم‌تر است؟
+            labelEn: What would you like to track?
+            type: SINGLE_SELECT
+            required: false
+            options:
+            - code: CONSISTENCY
+              labelFa: استمرار
+              labelEn: Consistency
+            - code: PERFORMANCE
+              labelFa: عملکرد
+              labelEn: Performance
+            - code: WELLBEING
+              labelFa: حس و حال عمومی
+              labelEn: Wellbeing
+            min: null
+            max: null
+          answers:
+            primaryGoal: GENERAL_FITNESS
+        timestamp: '2026-12-17T12:00:30Z'
+      summary: Draft
+    AssessmentSubmitted:
+      value:
+        success: true
+        code: SUCCESS
+        message: Operation successful
+        messageFa: عملیات موفق بود
+        data:
+          subscriptionId: 701
+          formVersion: 1
+          status: SUBMITTED
+          revision: 2
+          submittedAt: '2026-12-17T12:01:30Z'
+          requiredCount: 5
+          answeredRequiredCount: 5
+          questions:
+          - code: primaryGoal
+            labelFa: هدف اصلی‌ات چیست؟
+            labelEn: What is your main goal?
+            type: SINGLE_SELECT
+            required: true
+            options:
+            - code: GENERAL_FITNESS
+              labelFa: آمادگی عمومی
+              labelEn: General fitness
+            - code: STRENGTH
+              labelFa: افزایش قدرت
+              labelEn: Strength
+            - code: MUSCLE_GAIN
+              labelFa: افزایش عضله
+              labelEn: Muscle gain
+            - code: FAT_LOSS
+              labelFa: کاهش چربی
+              labelEn: Fat loss
+            - code: OTHER
+              labelFa: هدف دیگری دارم
+              labelEn: Other
+            min: null
+            max: null
+          - code: experience
+            labelFa: تجربهٔ تمرینت چقدر است؟
+            labelEn: How experienced are you?
+            type: SINGLE_SELECT
+            required: true
+            options:
+            - code: BEGINNER
+              labelFa: تازه‌کار
+              labelEn: Beginner
+            - code: INTERMEDIATE
+              labelFa: متوسط
+              labelEn: Intermediate
+            - code: ADVANCED
+              labelFa: پیشرفته
+              labelEn: Advanced
+            min: null
+            max: null
+          - code: limitations
+            labelFa: برای محدودیت‌های جسمی یا سلامتی نیاز به هماهنگی داری؟
+            labelEn: Would you like to discuss any health or physical restrictions?
+            type: SINGLE_SELECT
+            required: true
+            options:
+            - code: 'NO'
+              labelFa: خیر
+              labelEn: 'No'
+            - code: DISCUSS_PRIVATELY
+              labelFa: بله، خصوصی با مربی صحبت می‌کنم
+              labelEn: Discuss privately
+            - code: SKIP
+              labelFa: ترجیح می‌دهم پاسخ ندهم
+              labelEn: Prefer not to answer
+            min: null
+            max: null
+          - code: trainingDays
+            labelFa: چند روز در هفته می‌توانی تمرین کنی؟
+            labelEn: How many days a week can you train?
+            type: INTEGER
+            required: true
+            options: []
+            min: 1
+            max: 7
+          - code: homeEquipment
+            labelFa: در خانه چه تجهیزاتی داری؟
+            labelEn: What equipment do you have at home?
+            type: SINGLE_SELECT
+            required: true
+            options:
+            - code: NONE
+              labelFa: بدون تجهیزات
+              labelEn: None
+            - code: BASIC
+              labelFa: تجهیزات پایه
+              labelEn: Basic equipment
+            - code: ADVANCED
+              labelFa: تجهیزات کامل
+              labelEn: Full equipment
+            min: null
+            max: null
+          - code: progressFocus
+            labelFa: برای پیگیری پیشرفت چه چیزی برایت مهم‌تر است؟
+            labelEn: What would you like to track?
+            type: SINGLE_SELECT
+            required: false
+            options:
+            - code: CONSISTENCY
+              labelFa: استمرار
+              labelEn: Consistency
+            - code: PERFORMANCE
+              labelFa: عملکرد
+              labelEn: Performance
+            - code: WELLBEING
+              labelFa: حس و حال عمومی
+              labelEn: Wellbeing
+            min: null
+            max: null
+          answers:
+            experience: BEGINNER
+            trainingDays: 3
+            primaryGoal: GENERAL_FITNESS
+            homeEquipment: BASIC
+            limitations: SKIP
+        timestamp: '2026-12-17T12:01:30Z'
+      summary: Submitted
 
   schemas:
     FieldIssue:
@@ -1960,3 +2781,281 @@ components:
                 avatar_url: { type: string, nullable: true }
                 role: { $ref: '#/components/schemas/Role' }
                 status: { $ref: '#/components/schemas/UserStatus' }
+
+    AssessmentSaveRequest:
+      type: object
+      required:
+      - formVersion
+      - expectedRevision
+      - action
+      - shareWithCoach
+      - answers
+      additionalProperties: false
+      properties:
+        formVersion:
+          type: integer
+          enum:
+          - 1
+          format: int32
+        expectedRevision:
+          type: integer
+          minimum: 0
+          format: int32
+          maximum: 2147483647
+        action:
+          type: string
+          enum:
+          - SAVE_DRAFT
+          - SUBMIT
+        shareWithCoach:
+          type: boolean
+        answers:
+          $ref: '#/components/schemas/AssessmentAnswers'
+          description: Full replacement of the current answer set. Use only question codes returned by GET. Provide all required answers on SUBMIT. Numeric answers must be JSON integer literals.
+      oneOf:
+      - properties:
+          action:
+            enum:
+            - SAVE_DRAFT
+            type: string
+          shareWithCoach:
+            enum:
+            - false
+            type: boolean
+      - properties:
+          action:
+            enum:
+            - SUBMIT
+            type: string
+          shareWithCoach:
+            enum:
+            - true
+            type: boolean
+    AssessmentAnswers:
+      type: object
+      required: []
+      additionalProperties: false
+      properties:
+        primaryGoal:
+          type: string
+          enum:
+          - GENERAL_FITNESS
+          - STRENGTH
+          - MUSCLE_GAIN
+          - FAT_LOSS
+          - OTHER
+        experience:
+          type: string
+          enum:
+          - BEGINNER
+          - INTERMEDIATE
+          - ADVANCED
+        limitations:
+          type: string
+          enum:
+          - 'NO'
+          - DISCUSS_PRIVATELY
+          - SKIP
+        trainingDays:
+          type: integer
+          minimum: 1
+          maximum: 7
+        homeEquipment:
+          type: string
+          enum:
+          - NONE
+          - BASIC
+          - ADVANCED
+        dietPattern:
+          type: string
+          enum:
+          - NO_PREFERENCE
+          - VEGETARIAN
+          - VEGAN
+          - DISCUSS_PRIVATELY
+        supplementInterest:
+          type: string
+          enum:
+          - 'YES'
+          - 'NO'
+        progressFocus:
+          type: string
+          enum:
+          - CONSISTENCY
+          - PERFORMANCE
+          - WELLBEING
+        contactWindow:
+          type: string
+          enum:
+          - MORNING
+          - AFTERNOON
+          - EVENING
+      description: Only send keys listed in the current GET questions. Omit unanswered keys. Dynamic rules and completeness are checked on the server.
+    AssessmentOption:
+      type: object
+      required:
+      - code
+      - labelFa
+      - labelEn
+      additionalProperties: false
+      properties:
+        code:
+          type: string
+        labelFa:
+          type: string
+        labelEn:
+          type: string
+    AssessmentQuestion:
+      type: object
+      required:
+      - code
+      - labelFa
+      - labelEn
+      - type
+      - required
+      - options
+      additionalProperties: false
+      properties:
+        code:
+          type: string
+        labelFa:
+          type: string
+        labelEn:
+          type: string
+        type:
+          type: string
+          enum:
+          - SINGLE_SELECT
+          - INTEGER
+        required:
+          type: boolean
+        options:
+          type: array
+          items:
+            $ref: '#/components/schemas/AssessmentOption'
+        min:
+          type: integer
+          nullable: true
+        max:
+          type: integer
+          nullable: true
+    AssessmentView:
+      type: object
+      required:
+      - subscriptionId
+      - formVersion
+      - status
+      - revision
+      - requiredCount
+      - answeredRequiredCount
+      - questions
+      - answers
+      additionalProperties: false
+      properties:
+        subscriptionId:
+          type: integer
+          minimum: 1
+          format: int64
+        formVersion:
+          type: integer
+          enum:
+          - 1
+          format: int32
+        status:
+          type: string
+          enum:
+          - NOT_STARTED
+          - DRAFT
+          - SUBMITTED
+        revision:
+          type: integer
+          minimum: 0
+          format: int32
+          maximum: 2147483647
+        submittedAt:
+          type: string
+          nullable: true
+          format: date-time
+        requiredCount:
+          type: integer
+          minimum: 0
+          format: int32
+        answeredRequiredCount:
+          type: integer
+          minimum: 0
+          format: int32
+        questions:
+          type: array
+          items:
+            $ref: '#/components/schemas/AssessmentQuestion'
+        answers:
+          $ref: '#/components/schemas/AssessmentAnswers'
+    AssessmentResponse:
+      type: object
+      required:
+      - success
+      - code
+      - message
+      - messageFa
+      - data
+      - timestamp
+      additionalProperties: false
+      properties:
+        success:
+          enum:
+          - true
+          type: boolean
+        code:
+          enum:
+          - SUCCESS
+          type: string
+        message:
+          type: string
+        messageFa:
+          type: string
+        data:
+          $ref: '#/components/schemas/AssessmentView'
+        timestamp:
+          type: string
+          format: date-time
+    AssessmentFieldIssue:
+      type: object
+      required:
+      - field
+      - code
+      additionalProperties: false
+      properties:
+        field:
+          type: string
+        code:
+          type: string
+      description: Assessment validation issues contain field and code only (not per-field localized messages).
+    AssessmentErrorResponse:
+      type: object
+      required:
+      - success
+      - code
+      - message
+      - messageFa
+      - timestamp
+      additionalProperties: false
+      properties:
+        success:
+          enum:
+          - false
+          type: boolean
+        code:
+          type: string
+        message:
+          type: string
+        messageFa:
+          type: string
+        data:
+          type: array
+          nullable: true
+          items:
+            $ref: '#/components/schemas/AssessmentFieldIssue'
+          description: Null for malformed requests and non-field errors; otherwise field and code pairs specific to assessment.
+        timestamp:
+          type: string
+          format: date-time
