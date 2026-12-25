@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Vigo – User Service
-  version: 1.9.0
+  version: 1.10.0
   description: |
     User profiles, coach marketplace profiles, coach plans, coach–athlete relations, and admin coach vetting.
 
@@ -37,6 +37,25 @@ info:
     ## Error codes (non-exhaustive)
     `VALIDATION_FAILED`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `PROFILE_NOT_READY`, `COACH_PROFILE_EXISTS`,
     `COACH_NOT_APPROVED`, `INVALID_STATE`, `ADMIN_PROTECTED`, `SELF_ACTION_NOT_ALLOWED`, `PLAN_ARCHIVED`, `INTERNAL_SERVER_ERROR`.
+    ## Dynamic program builder
+    Structured in-app programs (WORKOUT / NUTRITION / SUPPLEMENT) are gated by the server flag
+    `app.dynamic-program.enabled` (default `false`). When the flag is off these routes are not registered and every
+    request is rejected by authentication/authorization (`401`/`403`); clients must not assume they are deployed.
+    When the flag is on, all dynamic-program responses carry `Cache-Control: no-store` and use `snake_case` JSON
+    fields (the checkout endpoints keep `camelCase`). Drafts are visible only to the owning coach. Athletes read only
+    the latest published revision of their own live subscription. Publishing never calls Storage: a program is stored
+    as an immutable JSON snapshot and shares the subscription's single `program_revision` counter with file
+    deliveries (`plan_file_assignments`). The coach subscription list reports the latest source as `program_source`.
+
+    Dynamic program error codes: `PROGRAM_TOO_LARGE` (413), `PROGRAM_KIND_NOT_IN_PLAN` (409, `data.kind`),
+    `PROGRAM_DRAFT_CONFLICT` (409, `data.draft_version`), `PROGRAM_DRAFT_CHANGED` (409, `data.draft_version`),
+    `PROGRAM_DRAFT_NOT_FOUND` (404), `PROGRAM_EMPTY` (409), `PROGRAM_REVISION_CONFLICT` (409,
+    `data.program_revision` and `data.source`), `PROGRAM_NOT_ASSIGNED` (404), `PROGRAM_SOURCE_NOT_FILE` (409),
+    `ASSESSMENT_REVISION_MISMATCH` (409), `SUBSCRIPTION_NOT_ACTIVE` (403). Validation failures are `400`
+    `VALIDATION_FAILED` with `data.issues[{path, code}]`; issue codes are `REQUIRED`, `INVALID_VALUE_TYPE`,
+    `UNKNOWN_FIELD`, `OUT_OF_RANGE`, `TOO_LONG`, `TOO_MANY`, `DUPLICATE`, `UNKNOWN_VALUE`, `INVALID_FORMAT`,
+    `INVALID_COMBINATION`, `NOT_ALLOWED`, `CATALOG_ITEM_NOT_FOUND`. Issues never echo submitted values.
+
 servers:
   - url: http://localhost:8080
     description: API Gateway
@@ -52,6 +71,8 @@ tags:
   - name: Coach applications (public)
   - name: Coach applications (admin)
   - name: Internal
+  - name: Dynamic program
+  - name: Program catalogue
 
 paths:
   /api/v1/users/me:
@@ -398,8 +419,10 @@ paths:
       summary: List my subscriptions with delivery state (COACH)
       description: |
         Lists the coach's subscriptions so the coach can see which athlete is
-        waiting for a program. `deliveryStatus` is `WAITING_FOR_PROGRAM` or
-        `DELIVERED`. Newest first.
+        waiting for a program. `delivery_status` is `WAITING_FOR_PROGRAM` or
+        `DELIVERED` (file and dynamic deliveries both count). `program_source` is
+        the source of the latest publication (`FILE`, `DYNAMIC` or `null`) and
+        `program_revision` is the shared counter of both sources. Newest first.
 
         This is also the coach's athlete list: a plan subscription is the
         coach-athlete relationship, so every athlete the coach works with appears
@@ -462,6 +485,96 @@ paths:
         '503': { $ref: '#/components/responses/StorageUnavailable' }
 
   /api/v1/coaches/me/subscriptions/{subscription_id}/program:
+    get:
+      tags: [Dynamic program]
+      operationId: getProgramOverview
+      summary: Program builder overview of a subscription (COACH)
+      description: |
+        Requires `app.dynamic-program.enabled=true`. Shows what the owning coach may build for
+        this subscription: `allowed_kinds` (the purchase-time services snapshot intersected with
+        WORKOUT, NUTRITION, SUPPLEMENT; legacy purchases without a snapshot fall back to the
+        plan's current program includes), assessment availability and revision, the delivery
+        state and the draft state.
+
+        `delivery.status` is `WAITING_FOR_PROGRAM` or `DELIVERED` (all required services have a
+        current delivery, file or dynamic). `delivery.source` is the source of the latest
+        revision across file and dynamic deliveries (`null` when nothing was published yet);
+        `delivery.services` is the current delivery per service. `draft.has_unpublished_changes`
+        is true when the stored draft differs from the last dynamic publication. Another
+        coach's or an unknown subscription returns `404 NOT_FOUND`; a cancelled or out-of-window
+        subscription is still readable here and is rejected only on writes.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/SubscriptionId' }
+      responses:
+        '200':
+          description: Overview
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramOverviewResponse' }
+              examples:
+                waiting:
+                  value:
+                    success: true
+                    code: SUCCESS
+                    message: Operation successful
+                    messageFa: عملیات موفق بود
+                    data:
+                      subscription_id: 701
+                      plan_id: 11
+                      athlete_id: 42
+                      athlete_display_name: سارا
+                      plan_title: برنامه ۸ هفته‌ای
+                      subscription_status: ACTIVE
+                      starts_at: '2026-12-01T08:00:00Z'
+                      ends_at: '2027-01-26T08:00:00Z'
+                      allowed_kinds: [WORKOUT, NUTRITION]
+                      assessment: { available: true, revision: 2, submitted_at: '2026-12-02T10:15:00Z' }
+                      delivery: { status: WAITING_FOR_PROGRAM, source: null, program_revision: 0, published_at: null, services: [] }
+                      draft: { exists: false, draft_version: 0, updated_at: null, has_unpublished_changes: false }
+                    timestamp: '2026-12-24T09:00:00Z'
+                delivered:
+                  value:
+                    success: true
+                    code: SUCCESS
+                    message: Operation successful
+                    messageFa: عملیات موفق بود
+                    data:
+                      subscription_id: 701
+                      plan_id: 11
+                      athlete_id: 42
+                      athlete_display_name: سارا
+                      plan_title: برنامه ۸ هفته‌ای
+                      subscription_status: ACTIVE
+                      starts_at: '2026-12-01T08:00:00Z'
+                      ends_at: '2027-01-26T08:00:00Z'
+                      allowed_kinds: [WORKOUT, NUTRITION]
+                      assessment: { available: true, revision: 2, submitted_at: '2026-12-02T10:15:00Z' }
+                      delivery:
+                        status: DELIVERED
+                        source: DYNAMIC
+                        program_revision: 3
+                        published_at: '2026-12-22T18:30:00Z'
+                        services:
+                          - { service: WORKOUT, source: DYNAMIC, program_revision: 3, published_at: '2026-12-22T18:30:00Z' }
+                          - { service: NUTRITION, source: FILE, program_revision: 2, published_at: '2026-12-20T12:00:00Z' }
+                      draft: { exists: true, draft_version: 5, updated_at: '2026-12-22T18:20:00Z', has_unpublished_changes: false }
+                    timestamp: '2026-12-24T09:00:00Z'
+        '400':
+          description: Invalid identifier
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: '`NOT_FOUND`: the subscription does not exist or is not owned by the caller.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '500': { $ref: '#/components/responses/InternalError' }
     put:
       tags: [Coach (self)]
       summary: Assign an uploaded program to a subscription (COACH)
@@ -501,21 +614,799 @@ paths:
         Allowed only for a subscription that belongs to the caller and has a
         delivered program. User performs this check before asking Storage for a
         short-lived URL; Storage never decides subscription access.
+
+        File and dynamic deliveries share one revision counter. `service` selects the
+        required service (`WORKOUT`, `NUTRITION`, `SUPPLEMENT`); when omitted and exactly
+        one current file exists it is selected automatically, otherwise
+        `400 PROGRAM_SERVICE_REQUIRED` is returned. The response `program_revision` and
+        `service` identify the delivered file.
+
+        When the latest delivery is a dynamic program and `service` is omitted, or when
+        the requested service is currently delivered dynamically, the endpoint does not
+        call Storage and returns `409 PROGRAM_SOURCE_NOT_FILE`; clients read
+        `GET /api/v1/users/me/subscriptions/{subscription_id}/program` instead. A
+        required service with no current delivery returns `404 PROGRAM_NOT_ASSIGNED`.
       operationId: getAthleteProgramDownloadUrl
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/SubscriptionId' }
+        - name: service
+          in: query
+          required: false
+          description: Required program service to download. Omit only when a single file is delivered.
+          schema: { type: string, enum: [WORKOUT, NUTRITION, SUPPLEMENT] }
       responses:
         '200':
           description: OK
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ProgramDownloadUrlResponse' }
+        '400':
+          description: '`PROGRAM_SERVICE_REQUIRED` (several files and no service) or `PROGRAM_SERVICE_INVALID` (service not on this plan).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
+        '404':
+          description: '`NOT_FOUND` (subscription not owned by the caller) or `PROGRAM_NOT_ASSIGNED` (no delivery yet).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '409':
+          description: '`PROGRAM_SOURCE_NOT_FILE`: the current program (or the requested service) is delivered in the app as a dynamic program; `PROGRAM_REVISION_CONFLICT` when the delivery changed while the link was issued.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+              examples:
+                sourceNotFile:
+                  value:
+                    success: false
+                    code: PROGRAM_SOURCE_NOT_FILE
+                    message: The current program is delivered in the app, not as a file
+                    messageFa: برنامهٔ فعلی درون برنامه ارائه می‌شود، نه به‌صورت فایل
+                    data: null
+                    timestamp: '2026-12-24T09:00:00Z'
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/StorageUnavailable' }
+
+  # ---- Dynamic program builder (flag: app.dynamic-program.enabled) --------------------
+  /api/v1/coaches/me/subscriptions/{subscription_id}/program/draft:
+    get:
+      tags: [Dynamic program]
+      operationId: getProgramDraft
+      summary: Get the program draft (COACH)
+      description: |
+        Requires `app.dynamic-program.enabled=true`. Returns `draft_version: 0` with
+        `content: null` when no draft has ever been saved for the subscription; otherwise
+        the stored draft with catalogue names already resolved and server-assigned
+        positions. `assessment_revision` is the assessment revision stored by the last
+        save. Another coach's subscription returns `404 NOT_FOUND`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/SubscriptionId' }
+      responses:
+        '200':
+          description: Draft view
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramDraftViewResponse' }
+              examples:
+                emptyDraft:
+                  value:
+                    success: true
+                    code: SUCCESS
+                    message: Operation successful
+                    messageFa: عملیات موفق بود
+                    data:
+                      subscription_id: 701
+                      draft_version: 0
+                      updated_at: null
+                      allowed_kinds: [WORKOUT, NUTRITION]
+                      assessment_revision: null
+                      content: null
+                    timestamp: '2026-12-24T09:00:00Z'
+        '400':
+          description: Invalid identifier
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: '`NOT_FOUND`: the subscription does not exist or is not owned by the caller.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    put:
+      tags: [Dynamic program]
+      operationId: saveProgramDraft
+      summary: Save the whole program draft (COACH)
+      description: |
+        Requires `app.dynamic-program.enabled=true`. Replaces the stored draft atomically.
+
+        Request envelope: a JSON object with only `draft_version` (required), optional
+        `assessment_revision` and optional `content`; maximum 262144 bytes
+        (`413 PROGRAM_TOO_LARGE`). Unknown envelope fields, non-integer versions, malformed
+        JSON, wrong content type and duplicate JSON keys are `400 VALIDATION_FAILED` with
+        `data.issues` addressed as `field`, `body` or `content...`.
+
+        Optimistic concurrency: `draft_version` must equal the stored version (0 when no
+        draft exists yet). Otherwise `409 PROGRAM_DRAFT_CONFLICT` with
+        `data.draft_version` = the stored version; two concurrent saves cannot both
+        succeed and a failed save writes nothing. When `assessment_revision` is sent it
+        must equal the submitted assessment revision of the subscription, otherwise
+        `409 ASSESSMENT_REVISION_MISMATCH`; it is stored as sent (omitting it clears it).
+
+        Entitlement: a non-null section for a kind not in the purchase-time snapshot is
+        `409 PROGRAM_KIND_NOT_IN_PLAN` with `data.kind`. A catalogue id that is missing,
+        inactive, global-but-inactive, or owned by another coach is reported as
+        `CATALOG_ITEM_NOT_FOUND` on the id path. Catalogue names replace submitted names;
+        custom items keep their `name`. Issue paths such as
+        `workout.days[0].exercises[0].sets` or `nutrition.days[0].meals[0].items[1].amount`
+        locate every problem; all issues are returned together and never echo values.
+        The response returns the normalized content and a computed `summary`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/SubscriptionId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProgramDraftRequest' }
+            examples:
+              save:
+                value:
+                  draft_version: 0
+                  assessment_revision: 2
+                  content:
+                    workout:
+                      days:
+                        - day_number: 1
+                          title: Chest & back
+                          is_rest_day: false
+                          notes: Warm up 10 minutes.
+                          exercises:
+                            - { position: 1, exercise_id: 1, sets: 4, reps_min: 8, reps_max: 12, rest_seconds: 90, tempo: '2-0-1', rpe: 7.5 }
+                            - { position: 2, exercise_id: null, name: Cable pull-through, sets: 3, duration_seconds: 45, rest_seconds: 60 }
+                        - { day_number: 2, title: Rest, is_rest_day: true, exercises: [] }
+                    nutrition:
+                      days:
+                        - day_number: 1
+                          title: Day 1
+                          meals:
+                            - position: 1
+                              meal_type: BREAKFAST
+                              title: Breakfast
+                              time_hint: '07:30'
+                              items:
+                                - { position: 1, food_id: 1, amount: 2, unit: SERVING }
+                                - { position: 2, food_id: 3, amount: 100, unit: GRAM }
+                                - { position: 3, food_id: null, name: Home-made bread, amount: 80, unit: GRAM }
+                    supplement:
+                      items:
+                        - { position: 1, supplement_id: 1, dose: 5, unit: GRAM, timing: POST_WORKOUT, frequency: TRAINING_DAYS, notes: With water. }
+      responses:
+        '200':
+          description: Saved
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramDraftSavedResponse' }
+        '400':
+          description: '`VALIDATION_FAILED` with `data.issues[{path, code}]`.'
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+              examples:
+                issues:
+                  value:
+                    success: false
+                    code: VALIDATION_FAILED
+                    message: Validation failed
+                    messageFa: اعتبارسنجی برنامه ناموفق بود
+                    data:
+                      issues:
+                        - { path: 'workout.days[0].exercises[0].sets', code: OUT_OF_RANGE }
+                        - { path: 'workout.days[0].exercises[0].rpe', code: OUT_OF_RANGE }
+                        - { path: 'workout.days[0].exercises[1].name', code: REQUIRED }
+                    timestamp: '2026-12-24T09:00:00Z'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`FORBIDDEN` (not a COACH) or `SUBSCRIPTION_NOT_ACTIVE` (cancelled, expired or not started).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '404':
+          description: '`NOT_FOUND`: the subscription does not exist or is not owned by the caller.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '409':
+          description: |
+            `PROGRAM_DRAFT_CONFLICT` (`data.draft_version`), `PROGRAM_DRAFT_CHANGED`
+            (`data.draft_version`), `PROGRAM_KIND_NOT_IN_PLAN` (`data.kind`) or
+            `ASSESSMENT_REVISION_MISMATCH` (data null).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+              examples:
+                draftConflict:
+                  value:
+                    success: false
+                    code: PROGRAM_DRAFT_CONFLICT
+                    message: The draft was changed by another save
+                    messageFa: پیش‌نویس همزمان تغییر کرده است؛ ابتدا نسخهٔ تازه را بارگذاری کنید
+                    data: { draft_version: 3 }
+                    timestamp: '2026-12-24T09:00:00Z'
+                kindNotInPlan:
+                  value:
+                    success: false
+                    code: PROGRAM_KIND_NOT_IN_PLAN
+                    message: A program kind is not included in this plan
+                    messageFa: این بخش در پلن خریداری‌شده وجود ندارد
+                    data: { kind: SUPPLEMENT }
+                    timestamp: '2026-12-24T09:00:00Z'
+        '413':
+          description: '`PROGRAM_TOO_LARGE`: body exceeds 262144 bytes.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /api/v1/coaches/me/subscriptions/{subscription_id}/program/publish:
+    post:
+      tags: [Dynamic program]
+      operationId: publishProgramDraft
+      summary: Publish the draft as the next immutable revision (COACH)
+      description: |
+        Requires `app.dynamic-program.enabled=true`. Freezes the stored draft (catalogue
+        names, macros and totals) into an immutable snapshot and creates the next revision
+        of the subscription's unified counter (`current_revision + 1`; file assignments
+        and dynamic publications share the same counter). Returns `201` with the new
+        `program_revision` and the published `kinds` (in the order WORKOUT, NUTRITION,
+        SUPPLEMENT; only kinds with publishable content are included). The draft itself is
+        kept; `has_unpublished_changes` becomes false. No Storage endpoint is called.
+
+        Request: `{expected_revision, draft_version}` only (maximum 4096 bytes; duplicate
+        JSON keys and unknown fields are `400 VALIDATION_FAILED`).
+        `expected_revision` must equal the current unified revision (0 when nothing was
+        published), otherwise `409 PROGRAM_REVISION_CONFLICT` with `data.program_revision`
+        and `data.source` (the current revision and its source). `draft_version` must
+        equal the stored draft version, otherwise `409 PROGRAM_DRAFT_CHANGED` with
+        `data.draft_version`. A subscription without a draft is `404 PROGRAM_DRAFT_NOT_FOUND`.
+        A draft with nothing publishable (rest days only, empty meals, empty supplement
+        list, empty content) is `409 PROGRAM_EMPTY`. Content is re-validated before
+        publishing (`400`, `409 PROGRAM_KIND_NOT_IN_PLAN`, `413 PROGRAM_TOO_LARGE`).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/SubscriptionId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProgramPublishRequest' }
+            examples:
+              publish:
+                value: { expected_revision: 0, draft_version: 1 }
+      responses:
+        '201':
+          description: Published
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramPublishResponse' }
+              examples:
+                published:
+                  value:
+                    success: true
+                    code: SUCCESS
+                    message: Operation successful
+                    messageFa: عملیات موفق بود
+                    data:
+                      subscription_id: 701
+                      program_revision: 1
+                      source: DYNAMIC
+                      kinds: [WORKOUT, NUTRITION]
+                      published_at: '2026-12-24T09:00:00Z'
+                      assessment_revision: 2
+                    timestamp: '2026-12-24T09:00:00Z'
+        '400':
+          description: '`VALIDATION_FAILED` with `data.issues[{path, code}]`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`FORBIDDEN` (not a COACH) or `SUBSCRIPTION_NOT_ACTIVE`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '404':
+          description: '`NOT_FOUND` (not owned by the caller) or `PROGRAM_DRAFT_NOT_FOUND` (nothing saved).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '409':
+          description: |
+            `PROGRAM_REVISION_CONFLICT` (`data.program_revision`, `data.source`),
+            `PROGRAM_DRAFT_CHANGED` (`data.draft_version`), `PROGRAM_EMPTY`,
+            `PROGRAM_KIND_NOT_IN_PLAN` (`data.kind`) or `ASSESSMENT_REVISION_MISMATCH`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+              examples:
+                revisionConflict:
+                  value:
+                    success: false
+                    code: PROGRAM_REVISION_CONFLICT
+                    message: A newer program revision exists
+                    messageFa: نسخهٔ جدیدتری از برنامه منتشر شده است
+                    data: { program_revision: 1, source: DYNAMIC }
+                    timestamp: '2026-12-24T09:00:00Z'
+                empty:
+                  value:
+                    success: false
+                    code: PROGRAM_EMPTY
+                    message: The draft has no publishable content
+                    messageFa: پیش‌نویس محتوای قابل انتشار ندارد
+                    data: null
+                    timestamp: '2026-12-24T09:00:00Z'
+        '413':
+          description: '`PROGRAM_TOO_LARGE`: the frozen snapshot exceeds 262144 bytes.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /api/v1/coaches/me/subscriptions/{subscription_id}/program/revisions:
+    get:
+      tags: [Dynamic program]
+      operationId: listProgramRevisions
+      summary: List program revisions across file and dynamic deliveries (COACH)
+      description: |
+        Requires `app.dynamic-program.enabled=true`. Newest first. One entry per unified
+        revision: dynamic publications carry `source: DYNAMIC`, `kinds`, `draft_version`
+        and `assessment_revision`; file deliveries are grouped per revision with
+        `source: FILE`, `kinds` equal to the delivered service codes and `files[{service, file_id}]`.
+        `file_id` is set only when the revision has exactly one file. `current_revision` is
+        the latest unified revision (0 when nothing was published). No Storage call is made.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/SubscriptionId' }
+      responses:
+        '200':
+          description: Revisions
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramRevisionListResponse' }
+              examples:
+                mixed:
+                  value:
+                    success: true
+                    code: SUCCESS
+                    message: Operation successful
+                    messageFa: عملیات موفق بود
+                    data:
+                      subscription_id: 701
+                      current_revision: 3
+                      items:
+                        - { revision: 3, source: DYNAMIC, published_at: '2026-12-22T18:30:00Z', kinds: [WORKOUT], assessment_revision: 2, draft_version: 4, file_id: null, files: [] }
+                        - { revision: 2, source: FILE, published_at: '2026-12-20T12:00:00Z', kinds: [NUTRITION], assessment_revision: null, draft_version: null, file_id: '3f1c0c1e-5b0a-4d5e-9a4b-2c7f1f7a9b10', files: [{ service: NUTRITION, file_id: '3f1c0c1e-5b0a-4d5e-9a4b-2c7f1f7a9b10' }] }
+                        - { revision: 1, source: DYNAMIC, published_at: '2026-12-18T09:00:00Z', kinds: [WORKOUT, NUTRITION], assessment_revision: 2, draft_version: 1, file_id: null, files: [] }
+                    timestamp: '2026-12-24T09:00:00Z'
+        '400':
+          description: Invalid identifier
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: '`NOT_FOUND`: the subscription does not exist or is not owned by the caller.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /api/v1/coaches/me/subscriptions/{subscription_id}/program/revisions/{revision}:
+    get:
+      tags: [Dynamic program]
+      operationId: getProgramRevision
+      summary: Get one immutable program revision (COACH)
+      description: |
+        Requires `app.dynamic-program.enabled=true`. Dynamic revisions return
+        `source: DYNAMIC`, `draft_version`, `assessment_revision`, `kinds` and the frozen
+        `content` snapshot (schema 1) exactly as the athlete received it; `files` is empty.
+        File revisions return `source: FILE`, `files[{service, file_id}]`, `kinds` equal
+        to the delivered service codes and `content: null`. No download URL is generated
+        and Storage is never called. An unknown revision or another coach's subscription
+        returns `404 NOT_FOUND`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/SubscriptionId' }
+        - { $ref: '#/components/parameters/Revision' }
+      responses:
+        '200':
+          description: Revision detail
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramRevisionDetailResponse' }
+              examples:
+                dynamic:
+                  value:
+                    success: true
+                    code: SUCCESS
+                    message: Operation successful
+                    messageFa: عملیات موفق بود
+                    data:
+                      revision: 3
+                      source: DYNAMIC
+                      published_at: '2026-12-22T18:30:00Z'
+                      draft_version: 4
+                      assessment_revision: 2
+                      kinds: [WORKOUT]
+                      files: []
+                      content:
+                        schema: 1
+                        kinds: [WORKOUT]
+                        workout:
+                          days:
+                            - day_number: 1
+                              title: Full body
+                              is_rest_day: false
+                              notes: null
+                              exercises:
+                                - position: 1
+                                  exercise: { id: 1, name: Barbell Squat, name_fa: اسکوات هالتر, category: STRENGTH, muscle_group: Quadriceps }
+                                  sets: 3
+                                  reps_min: 10
+                                  reps_max: null
+                                  duration_seconds: null
+                                  rest_seconds: 60
+                                  tempo: null
+                                  rpe: null
+                                  notes: null
+                          summary: { training_days: 1, rest_days: 0, total_exercises: 1, total_sets: 3 }
+                    timestamp: '2026-12-24T09:00:00Z'
+        '400':
+          description: Invalid identifier or revision
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: '`NOT_FOUND`: unknown revision or a subscription not owned by the caller.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /api/v1/users/me/subscriptions/{subscription_id}/program:
+    get:
+      tags: [Dynamic program]
+      operationId: getMyProgram
+      summary: Get the latest published program of my subscription (ATHLETE)
+      description: |
+        Requires `app.dynamic-program.enabled=true`. ATHLETE only. Returns the latest
+        published revision of the caller's own live subscription across file and dynamic
+        deliveries: `program_revision`, `source` (`FILE` or `DYNAMIC`), `published_at`,
+        `kinds` and `content`. `content` is the frozen snapshot (schema 1) when the latest
+        revision is `DYNAMIC`, and `null` when it is `FILE` (the file is fetched with
+        `GET .../program/download-url`). `deliveries` lists the current delivery per
+        service across both sources, ordered WORKOUT, NUTRITION, SUPPLEMENT, then other
+        codes: dynamic services carry their frozen section object in `content`
+        (`days`/`items` + `summary`), file services carry `content: null`.
+
+        Drafts are never exposed. Another athlete's or unknown subscription returns
+        `404 NOT_FOUND`. A subscription outside its live window, cancelled or not started
+        returns `403 SUBSCRIPTION_NOT_ACTIVE`. When nothing has been published yet the
+        response is `404 PROGRAM_NOT_ASSIGNED` (waiting state). A COACH token is
+        `403 FORBIDDEN`. Response is `Cache-Control: no-store`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/SubscriptionId' }
+      responses:
+        '200':
+          description: Latest published program
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AthleteProgramResponse' }
+              examples:
+                hybrid:
+                  value:
+                    success: true
+                    code: SUCCESS
+                    message: Operation successful
+                    messageFa: عملیات موفق بود
+                    data:
+                      subscription_id: 701
+                      program_revision: 3
+                      source: DYNAMIC
+                      published_at: '2026-12-22T18:30:00Z'
+                      kinds: [WORKOUT, NUTRITION]
+                      content:
+                        schema: 1
+                        kinds: [WORKOUT, NUTRITION]
+                        workout:
+                          days:
+                            - day_number: 1
+                              title: Full body
+                              is_rest_day: false
+                              notes: null
+                              exercises:
+                                - position: 1
+                                  exercise: { id: 1, name: Barbell Squat, name_fa: اسکوات هالتر, category: STRENGTH, muscle_group: Quadriceps }
+                                  sets: 3
+                                  reps_min: 10
+                                  reps_max: null
+                                  duration_seconds: null
+                                  rest_seconds: 60
+                                  tempo: null
+                                  rpe: null
+                                  notes: null
+                          summary: { training_days: 1, rest_days: 0, total_exercises: 1, total_sets: 3 }
+                        nutrition:
+                          days:
+                            - day_number: 1
+                              title: Day 1
+                              notes: null
+                              meals:
+                                - position: 1
+                                  meal_type: BREAKFAST
+                                  title: Breakfast
+                                  time_hint: '07:30'
+                                  notes: null
+                                  items:
+                                    - position: 1
+                                      food: { id: 1, name_fa: تخم‌مرغ, name_en: Egg, category: PROTEIN }
+                                      amount: 2
+                                      unit: SERVING
+                                      grams: 100.00
+                                      kcal: 155.0
+                                      protein_g: 13.0
+                                      carb_g: 1.2
+                                      fat_g: 11.0
+                                  totals: { kcal: 155.0, protein_g: 13.0, carb_g: 1.2, fat_g: 11.0, unknown_items: 0 }
+                              totals: { kcal: 155.0, protein_g: 13.0, carb_g: 1.2, fat_g: 11.0, unknown_items: 0 }
+                          summary: { days: 1, meals: 1, unknown_items: 0 }
+                      deliveries:
+                        - { service: WORKOUT, source: DYNAMIC, program_revision: 3, published_at: '2026-12-22T18:30:00Z', content: { days: [] } }
+                        - { service: NUTRITION, source: DYNAMIC, program_revision: 3, published_at: '2026-12-22T18:30:00Z', content: { days: [] } }
+                    timestamp: '2026-12-24T09:00:00Z'
+        '400':
+          description: Invalid identifier
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`FORBIDDEN` (not an ATHLETE) or `SUBSCRIPTION_NOT_ACTIVE`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '404':
+          description: '`NOT_FOUND` (another athlete or unknown subscription) or `PROGRAM_NOT_ASSIGNED` (waiting for a program).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+              examples:
+                waiting:
+                  value:
+                    success: false
+                    code: PROGRAM_NOT_ASSIGNED
+                    message: No program has been assigned
+                    messageFa: برنامه‌ای اختصاص داده نشده است
+                    data: null
+                    timestamp: '2026-12-24T09:00:00Z'
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  # ---- Program catalogue (flag: app.dynamic-program.enabled) ---------------------------
+  /api/v1/program-catalog/exercises:
+    get:
+      tags: [Program catalogue]
+      operationId: listExerciseCatalog
+      summary: Search the exercise catalogue (COACH)
+      description: |
+        Requires `app.dynamic-program.enabled=true`. COACH only. Returns active GLOBAL
+        exercises plus active COACH exercises owned by the caller (`owner: OWN`); another
+        coach's custom rows are never returned. Global rows come first, then alphabetical
+        by name. Optional filters combine with AND. Response is `Cache-Control: no-store`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/CatalogQuery'
+        - name: category
+          in: query
+          schema: { type: string, enum: [STRENGTH, CARDIO, MOBILITY, CORE, FLEXIBILITY, PLYOMETRIC] }
+        - name: equipment_level
+          in: query
+          schema: { type: string, enum: [NONE, BASIC, ADVANCED, GYM] }
+        - { $ref: '#/components/parameters/CatalogPage' }
+        - { $ref: '#/components/parameters/CatalogSize' }
+      responses:
+        '200':
+          description: Exercise catalogue page
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExerciseCatalogPageResponse' }
+              examples:
+                page:
+                  value:
+                    success: true
+                    code: SUCCESS
+                    message: Operation successful
+                    messageFa: عملیات موفق بود
+                    data:
+                      page: 0
+                      size: 20
+                      totalElements: 1
+                      totalPages: 1
+                      content:
+                        - id: 1
+                          scope: GLOBAL
+                          owner: GLOBAL
+                          name: Barbell Squat
+                          name_fa: اسکوات هالتر
+                          category: STRENGTH
+                          muscle_group: Quadriceps
+                          equipment_level: GYM
+                          description: A compound lower-body movement focused on squat mechanics.
+                    timestamp: '2026-12-24T09:00:00Z'
+        '400':
+          description: '`VALIDATION_FAILED` with `data.issues` on `q`, `category`, `equipment_level`, `page` or `size`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+              examples:
+                badCategory:
+                  value:
+                    success: false
+                    code: VALIDATION_FAILED
+                    message: Validation failed
+                    messageFa: اعتبارسنجی برنامه ناموفق بود
+                    data:
+                      issues:
+                        - { path: category, code: UNKNOWN_VALUE }
+                    timestamp: '2026-12-24T09:00:00Z'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /api/v1/program-catalog/foods:
+    get:
+      tags: [Program catalogue]
+      operationId: listFoodCatalog
+      summary: Search the food catalogue (COACH)
+      description: |
+        Requires `app.dynamic-program.enabled=true`. COACH only. Returns active GLOBAL
+        foods plus active COACH foods owned by the caller. Each row defines one serving
+        (`serving_label`, `serving_grams`) and per-serving macros; meal-item macros are
+        computed from these values and frozen at publish time. Optional filters combine
+        with AND. Response is `Cache-Control: no-store`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/CatalogQuery'
+        - name: category
+          in: query
+          schema: { type: string, enum: [PROTEIN, CARBOHYDRATE, FAT, VEGETABLE, FRUIT, DAIRY, LEGUME, GRAIN, BEVERAGE, OTHER] }
+        - { $ref: '#/components/parameters/CatalogPage' }
+        - { $ref: '#/components/parameters/CatalogSize' }
+      responses:
+        '200':
+          description: Food catalogue page
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FoodCatalogPageResponse' }
+              examples:
+                page:
+                  value:
+                    success: true
+                    code: SUCCESS
+                    message: Operation successful
+                    messageFa: عملیات موفق بود
+                    data:
+                      page: 0
+                      size: 20
+                      totalElements: 1
+                      totalPages: 1
+                      content:
+                        - id: 1
+                          scope: GLOBAL
+                          owner: GLOBAL
+                          name_fa: تخم‌مرغ
+                          name_en: Egg
+                          category: PROTEIN
+                          serving_label: 1 egg (50 g)
+                          serving_grams: 50
+                          kcal: 77.5
+                          protein_g: 6.5
+                          carb_g: 0.6
+                          fat_g: 5.5
+                          fiber_g: 0
+                    timestamp: '2026-12-24T09:00:00Z'
+        '400':
+          description: '`VALIDATION_FAILED` with `data.issues` on `q`, `category`, `page` or `size`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /api/v1/program-catalog/supplements:
+    get:
+      tags: [Program catalogue]
+      operationId: listSupplementCatalog
+      summary: Search the supplement catalogue (COACH)
+      description: |
+        Requires `app.dynamic-program.enabled=true`. COACH only. Returns active GLOBAL
+        supplements plus active COACH supplements owned by the caller. Optional filters
+        combine with AND. Response is `Cache-Control: no-store`. Creating coach-owned
+        catalogue rows is P1 and is not part of this contract version.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/CatalogQuery'
+        - name: category
+          in: query
+          schema: { type: string, enum: [PROTEIN, CREATINE, VITAMIN, MINERAL, OMEGA, AMINO_ACID, PRE_WORKOUT, OTHER] }
+        - { $ref: '#/components/parameters/CatalogPage' }
+        - { $ref: '#/components/parameters/CatalogSize' }
+      responses:
+        '200':
+          description: Supplement catalogue page
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupplementCatalogPageResponse' }
+              examples:
+                page:
+                  value:
+                    success: true
+                    code: SUCCESS
+                    message: Operation successful
+                    messageFa: عملیات موفق بود
+                    data:
+                      page: 0
+                      size: 20
+                      totalElements: 1
+                      totalPages: 1
+                      content:
+                        - id: 1
+                          scope: GLOBAL
+                          owner: GLOBAL
+                          name_fa: کراتین مونوهیدرات
+                          name_en: Creatine monohydrate
+                          category: CREATINE
+                          default_unit: GRAM
+                          default_note: 5 g daily; mix with water.
+                    timestamp: '2026-12-24T09:00:00Z'
+        '400':
+          description: '`VALIDATION_FAILED` with `data.issues` on `q`, `category`, `page` or `size`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProgramErrorResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
 
   /api/v1/users/me/subscriptions:
     get:
@@ -1634,6 +2525,26 @@ components:
       name: size
       in: query
       schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    Revision:
+      name: revision
+      in: path
+      required: true
+      description: Unified program revision (shared by file and dynamic deliveries).
+      schema: { type: integer, minimum: 1 }
+    CatalogQuery:
+      name: q
+      in: query
+      required: false
+      description: Case-insensitive substring match; trimmed; maximum 120 characters after trimming.
+      schema: { type: string, maxLength: 120 }
+    CatalogPage:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 0, default: 0 }
+    CatalogSize:
+      name: size
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
 
   responses:
     BadRequest:
@@ -2163,6 +3074,14 @@ components:
         delivery_status: { type: string, enum: [WAITING_FOR_PROGRAM, DELIVERED] }
         program_revision: { type: integer, minimum: 0 }
         program_assigned_at: { type: string, format: date-time, nullable: true }
+        program_source:
+          type: string
+          enum: [FILE, DYNAMIC]
+          nullable: true
+          description: |
+            Source of the latest published revision across file and dynamic deliveries; `null`
+            when nothing was published yet. `program_revision` is the same unified counter for
+            both sources, so a dynamic publication increments it too.
 
     CoachSubscriptionPage:
       allOf:
@@ -2193,17 +3112,27 @@ components:
       required: [subscription_id, file_id, delivery_status, program_revision]
       properties:
         subscription_id: { type: integer, format: int64, minimum: 1 }
-        file_id: { type: string, format: uuid }
+        file_id: { type: string, format: uuid, description: '`file_id` of the request (legacy single-file assignment).' }
         delivery_status: { type: string, enum: [WAITING_FOR_PROGRAM, DELIVERED] }
-        program_revision: { type: integer, minimum: 0 }
+        program_revision: { type: integer, minimum: 0, description: Unified revision shared with dynamic publications. }
         program_assigned_at: { type: string, format: date-time, nullable: true }
+        files:
+          type: array
+          description: Current file per service after this assignment (present when the request used `files`).
+          items:
+            type: object
+            required: [service, file_id]
+            properties:
+              service: { type: string, enum: [PROGRAM, WORKOUT, NUTRITION, SUPPLEMENT] }
+              file_id: { type: string, format: uuid }
 
     ProgramDownloadUrl:
       type: object
-      required: [subscription_id, program_revision, url, expires_at]
+      required: [subscription_id, program_revision, service, url, expires_at]
       properties:
         subscription_id: { type: integer, format: int64, minimum: 1 }
-        program_revision: { type: integer, minimum: 0 }
+        program_revision: { type: integer, minimum: 0, description: Unified revision of the delivered file. }
+        service: { type: string, enum: [PROGRAM, WORKOUT, NUTRITION, SUPPLEMENT], description: Service code of the delivered file. }
         url: { type: string, description: Short-lived signed URL issued by Storage. }
         expires_at: { type: string, description: RFC 3339 UTC expiry. }
 
@@ -3059,3 +3988,790 @@ components:
         timestamp:
           type: string
           format: date-time
+
+    # ---- Dynamic program builder schemas ----------------------------------------------
+    ProgramIssue:
+      type: object
+      required: [path, code]
+      additionalProperties: false
+      properties:
+        path:
+          type: string
+          description: Document path of the offending value (request-envelope field, body, content, or a nested path).
+          example: workout.days[0].exercises[0].sets
+        code:
+          type: string
+          enum: [REQUIRED, INVALID_VALUE_TYPE, UNKNOWN_FIELD, OUT_OF_RANGE, TOO_LONG, TOO_MANY, DUPLICATE, UNKNOWN_VALUE, INVALID_FORMAT, INVALID_COMBINATION, NOT_ALLOWED, CATALOG_ITEM_NOT_FOUND]
+      description: Path-addressed validation issue. Responses never echo submitted values.
+
+    ProgramIssueList:
+      type: object
+      required: [issues]
+      properties:
+        issues:
+          type: array
+          items: { $ref: '#/components/schemas/ProgramIssue' }
+
+    ProgramErrorResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          properties:
+            success: { enum: [false], type: boolean }
+            data:
+              nullable: true
+              description: |
+                `{issues: [ProgramIssue]}` for `VALIDATION_FAILED`; `{kind}` for
+                `PROGRAM_KIND_NOT_IN_PLAN`; `{draft_version}` for `PROGRAM_DRAFT_CONFLICT`
+                and `PROGRAM_DRAFT_CHANGED`; `{program_revision, source}` for
+                `PROGRAM_REVISION_CONFLICT`; otherwise `null`.
+
+    ProgramKind: { type: string, enum: [WORKOUT, NUTRITION, SUPPLEMENT] }
+    ProgramSource: { type: string, enum: [FILE, DYNAMIC] }
+    ProgramServiceCode: { type: string, enum: [PROGRAM, WORKOUT, NUTRITION, SUPPLEMENT] }
+
+    ProgramDraftRequest:
+      type: object
+      additionalProperties: false
+      required: [draft_version]
+      properties:
+        draft_version:
+          type: integer
+          minimum: 0
+          description: Optimistic version. Must equal the stored draft version (0 when no draft exists yet).
+        assessment_revision:
+          type: integer
+          minimum: 1
+          nullable: true
+          description: Optional. When sent it must equal the submitted assessment revision of the subscription; stored as sent (omitting it clears it).
+        content:
+          allOf: [{ $ref: '#/components/schemas/ProgramDraftContent' }]
+          nullable: true
+          description: Omitted or null for an empty draft. Only kinds in `allowed_kinds` may be present and non-null.
+
+    ProgramDraftContent:
+      type: object
+      additionalProperties: false
+      properties:
+        workout: { allOf: [{ $ref: '#/components/schemas/ProgramWorkoutSection' }], nullable: true }
+        nutrition: { allOf: [{ $ref: '#/components/schemas/ProgramNutritionSection' }], nullable: true }
+        supplement: { allOf: [{ $ref: '#/components/schemas/ProgramSupplementSection' }], nullable: true }
+
+    ProgramWorkoutSection:
+      type: object
+      additionalProperties: false
+      required: [days]
+      properties:
+        days: { type: array, maxItems: 7, items: { $ref: '#/components/schemas/ProgramWorkoutDay' } }
+
+    ProgramWorkoutDay:
+      type: object
+      additionalProperties: false
+      required: [day_number, title]
+      properties:
+        day_number: { type: integer, minimum: 1, maximum: 7, description: Unique within the workout section. }
+        title: { type: string, minLength: 1, maxLength: 80 }
+        is_rest_day: { type: boolean, default: false, description: A rest day must not contain exercises. }
+        notes: { type: string, maxLength: 400, nullable: true }
+        exercises: { type: array, maxItems: 60, default: [], items: { $ref: '#/components/schemas/ProgramWorkoutExercise' } }
+
+    ProgramWorkoutExercise:
+      type: object
+      additionalProperties: false
+      required: [sets]
+      properties:
+        position: { type: integer, minimum: 1, maximum: 60, description: Optional and unique within the day; the server stores positions 1..n in array order. }
+        exercise_id: { type: integer, format: int64, nullable: true, description: Active catalogue exercise id visible to the caller (global or own). Its catalogue name is used. }
+        name: { type: string, minLength: 1, maxLength: 120, nullable: true, description: Required when exercise_id is null or omitted (custom exercise). Ignored when a catalogue id is given. }
+        sets: { type: integer, minimum: 1, maximum: 20 }
+        reps_min: { type: integer, minimum: 1, maximum: 100, nullable: true }
+        reps_max: { type: integer, minimum: 1, maximum: 100, nullable: true, description: Requires reps_min and must be >= reps_min. }
+        duration_seconds: { type: integer, minimum: 1, maximum: 3600, nullable: true, description: Required when no repetition range is given. }
+        rest_seconds: { type: integer, minimum: 0, maximum: 600, default: 60 }
+        tempo: { type: string, maxLength: 12, nullable: true }
+        rpe: { type: number, minimum: 1, maximum: 10, multipleOf: 0.5, nullable: true }
+        notes: { type: string, maxLength: 300, nullable: true }
+
+    ProgramNutritionSection:
+      type: object
+      additionalProperties: false
+      required: [days]
+      properties:
+        days: { type: array, maxItems: 7, items: { $ref: '#/components/schemas/ProgramNutritionDay' } }
+
+    ProgramNutritionDay:
+      type: object
+      additionalProperties: false
+      required: [day_number, title]
+      properties:
+        day_number: { type: integer, minimum: 1, maximum: 7, description: Unique within the nutrition section. }
+        title: { type: string, minLength: 1, maxLength: 80 }
+        notes: { type: string, maxLength: 400, nullable: true }
+        meals: { type: array, maxItems: 15, default: [], items: { $ref: '#/components/schemas/ProgramMeal' } }
+
+    ProgramMeal:
+      type: object
+      additionalProperties: false
+      required: [meal_type, title]
+      properties:
+        position: { type: integer, minimum: 1, maximum: 15, description: Optional and unique within the day; the server stores positions 1..n in array order. }
+        meal_type: { type: string, enum: [BREAKFAST, LUNCH, DINNER, SNACK, PRE_WORKOUT, POST_WORKOUT] }
+        title: { type: string, minLength: 1, maxLength: 80 }
+        time_hint: { type: string, pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$', nullable: true, example: '07:30' }
+        notes: { type: string, maxLength: 400, nullable: true }
+        items: { type: array, maxItems: 50, default: [], items: { $ref: '#/components/schemas/ProgramMealItem' } }
+
+    ProgramMealItem:
+      type: object
+      additionalProperties: false
+      required: [amount, unit]
+      properties:
+        position: { type: integer, minimum: 1, maximum: 50, description: Optional and unique within the meal; the server stores positions 1..n in array order. }
+        food_id: { type: integer, format: int64, nullable: true, description: Active catalogue food id visible to the caller (global or own). Its name_fa and serving macros are used. }
+        name: { type: string, minLength: 1, maxLength: 120, nullable: true, description: Required when food_id is null or omitted (custom food; macros stay unknown). Ignored when a catalogue id is given. }
+        amount: { type: number, minimum: 0.01, maximum: 5000, description: At most 2 decimal places. SERVING = number of catalogue servings; GRAM = grams scaled by serving_grams. }
+        unit: { type: string, enum: [SERVING, GRAM] }
+        note: { type: string, maxLength: 200, nullable: true }
+
+    ProgramSupplementSection:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/ProgramSupplementItem' } }
+
+    ProgramSupplementItem:
+      type: object
+      additionalProperties: false
+      required: [dose, unit, timing, frequency]
+      properties:
+        position: { type: integer, minimum: 1, maximum: 50, description: Optional and unique within the list; the server stores positions 1..n in array order. }
+        supplement_id: { type: integer, format: int64, nullable: true, description: Active catalogue supplement id visible to the caller (global or own). Its name_fa is used. }
+        name: { type: string, minLength: 1, maxLength: 120, nullable: true, description: Required when supplement_id is null or omitted (custom supplement). Ignored when a catalogue id is given. }
+        dose: { type: number, minimum: 0.01, maximum: 10000, description: At most 2 decimal places. }
+        unit: { type: string, enum: [GRAM, MILLIGRAM, CAPSULE, TABLET, SCOOP, MILLILITER, DROP] }
+        timing: { type: string, enum: [MORNING, PRE_WORKOUT, POST_WORKOUT, WITH_MEAL, BEFORE_SLEEP, ANYTIME] }
+        frequency: { type: string, enum: [DAILY, TRAINING_DAYS, REST_DAYS, WEEKLY, AS_NEEDED] }
+        notes: { type: string, maxLength: 400, nullable: true }
+
+    ProgramDraftExerciseView:
+      type: object
+      required: [position, name, sets, rest_seconds]
+      properties:
+        position: { type: integer, description: Server-assigned position 1..n in array order. }
+        exercise_id: { type: integer, format: int64, nullable: true }
+        name: { type: string, description: Catalogue name when exercise_id is set, otherwise the stored custom name. }
+        sets: { type: integer }
+        reps_min: { type: integer, nullable: true }
+        reps_max: { type: integer, nullable: true }
+        duration_seconds: { type: integer, nullable: true }
+        rest_seconds: { type: integer }
+        tempo: { type: string, nullable: true }
+        rpe: { type: number, nullable: true }
+        notes: { type: string, nullable: true }
+
+    ProgramDraftWorkoutDay:
+      type: object
+      required: [day_number, title, is_rest_day, exercises]
+      properties:
+        day_number: { type: integer }
+        title: { type: string }
+        is_rest_day: { type: boolean }
+        notes: { type: string, nullable: true }
+        exercises: { type: array, items: { $ref: '#/components/schemas/ProgramDraftExerciseView' } }
+
+    ProgramDraftWorkoutSection:
+      type: object
+      required: [days]
+      properties:
+        days: { type: array, items: { $ref: '#/components/schemas/ProgramDraftWorkoutDay' } }
+
+    ProgramDraftMealItem:
+      type: object
+      required: [position, name, unit]
+      properties:
+        position: { type: integer }
+        food_id: { type: integer, format: int64, nullable: true }
+        name: { type: string }
+        amount: { type: number, nullable: true }
+        unit: { type: string, enum: [SERVING, GRAM], nullable: true }
+        note: { type: string, nullable: true }
+
+    ProgramDraftMeal:
+      type: object
+      required: [position, meal_type, title, items]
+      properties:
+        position: { type: integer }
+        meal_type: { type: string, nullable: true }
+        title: { type: string }
+        time_hint: { type: string, nullable: true }
+        notes: { type: string, nullable: true }
+        items: { type: array, items: { $ref: '#/components/schemas/ProgramDraftMealItem' } }
+
+    ProgramDraftNutritionDay:
+      type: object
+      required: [day_number, title, meals]
+      properties:
+        day_number: { type: integer }
+        title: { type: string }
+        notes: { type: string, nullable: true }
+        meals: { type: array, items: { $ref: '#/components/schemas/ProgramDraftMeal' } }
+
+    ProgramDraftNutritionSection:
+      type: object
+      required: [days]
+      properties:
+        days: { type: array, items: { $ref: '#/components/schemas/ProgramDraftNutritionDay' } }
+
+    ProgramDraftSupplementItem:
+      type: object
+      required: [position, name]
+      properties:
+        position: { type: integer }
+        supplement_id: { type: integer, format: int64, nullable: true }
+        name: { type: string }
+        dose: { type: number, nullable: true }
+        unit: { type: string, nullable: true }
+        timing: { type: string, nullable: true }
+        frequency: { type: string, nullable: true }
+        notes: { type: string, nullable: true }
+
+    ProgramDraftSupplementSection:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/ProgramDraftSupplementItem' } }
+
+    ProgramDraftDocument:
+      type: object
+      description: Normalized draft document. Each section is null when it was not part of the saved draft.
+      properties:
+        workout: { allOf: [{ $ref: '#/components/schemas/ProgramDraftWorkoutSection' }], nullable: true }
+        nutrition: { allOf: [{ $ref: '#/components/schemas/ProgramDraftNutritionSection' }], nullable: true }
+        supplement: { allOf: [{ $ref: '#/components/schemas/ProgramDraftSupplementSection' }], nullable: true }
+
+    ProgramWorkoutSummary:
+      type: object
+      required: [training_days, rest_days, total_exercises, total_sets]
+      properties:
+        training_days: { type: integer }
+        rest_days: { type: integer }
+        total_exercises: { type: integer }
+        total_sets: { type: integer }
+
+    ProgramDailyAverage:
+      type: object
+      required: [kcal, protein_g, carb_g, fat_g]
+      properties:
+        kcal: { type: number, description: Rounded to 1 decimal per item, then summed and averaged over nutrition days. }
+        protein_g: { type: number }
+        carb_g: { type: number }
+        fat_g: { type: number }
+
+    ProgramNutritionSummary:
+      type: object
+      required: [days, meals, unknown_items, daily_average]
+      properties:
+        days: { type: integer }
+        meals: { type: integer }
+        unknown_items: { type: integer, description: Number of custom items (no macros). }
+        daily_average: { $ref: '#/components/schemas/ProgramDailyAverage' }
+
+    ProgramSupplementSummary:
+      type: object
+      required: [count]
+      properties:
+        count: { type: integer }
+
+    ProgramDraftSummary:
+      type: object
+      properties:
+        workout: { allOf: [{ $ref: '#/components/schemas/ProgramWorkoutSummary' }], nullable: true }
+        nutrition: { allOf: [{ $ref: '#/components/schemas/ProgramNutritionSummary' }], nullable: true }
+        supplement: { allOf: [{ $ref: '#/components/schemas/ProgramSupplementSummary' }], nullable: true }
+
+    ProgramDraftView:
+      type: object
+      required: [subscription_id, draft_version, allowed_kinds]
+      properties:
+        subscription_id: { type: integer, format: int64 }
+        draft_version: { type: integer, minimum: 0, description: 0 when no draft exists; otherwise the optimistic version. }
+        updated_at: { type: string, format: date-time, nullable: true }
+        allowed_kinds: { type: array, items: { $ref: '#/components/schemas/ProgramKind' } }
+        assessment_revision: { type: integer, nullable: true }
+        content: { allOf: [{ $ref: '#/components/schemas/ProgramDraftDocument' }], nullable: true }
+
+    ProgramDraftSaved:
+      type: object
+      required: [subscription_id, draft_version, allowed_kinds, content, summary]
+      properties:
+        subscription_id: { type: integer, format: int64 }
+        draft_version: { type: integer, minimum: 1, description: The version after this save. }
+        updated_at: { type: string, format: date-time }
+        allowed_kinds: { type: array, items: { $ref: '#/components/schemas/ProgramKind' } }
+        assessment_revision: { type: integer, nullable: true }
+        content: { $ref: '#/components/schemas/ProgramDraftDocument' }
+        summary: { $ref: '#/components/schemas/ProgramDraftSummary' }
+
+    ProgramAssessmentInfo:
+      type: object
+      required: [available]
+      properties:
+        available: { type: boolean, description: True only when the plan requires an assessment and the athlete submitted it. }
+        revision: { type: integer, nullable: true }
+        submitted_at: { type: string, format: date-time, nullable: true }
+
+    ProgramServiceDelivery:
+      type: object
+      required: [service, source, program_revision]
+      properties:
+        service: { $ref: '#/components/schemas/ProgramServiceCode' }
+        source: { $ref: '#/components/schemas/ProgramSource' }
+        program_revision: { type: integer, minimum: 1 }
+        published_at: { type: string, format: date-time, nullable: true }
+
+    ProgramDeliveryInfo:
+      type: object
+      required: [status, program_revision, services]
+      properties:
+        status: { type: string, enum: [WAITING_FOR_PROGRAM, DELIVERED] }
+        source: { allOf: [{ $ref: '#/components/schemas/ProgramSource' }], nullable: true, description: Source of the latest revision across both sources; null when nothing was published. }
+        program_revision: { type: integer, minimum: 0 }
+        published_at: { type: string, format: date-time, nullable: true }
+        services: { type: array, items: { $ref: '#/components/schemas/ProgramServiceDelivery' } }
+
+    ProgramDraftInfo:
+      type: object
+      required: [exists, draft_version, has_unpublished_changes]
+      properties:
+        exists: { type: boolean }
+        draft_version: { type: integer, minimum: 0 }
+        updated_at: { type: string, format: date-time, nullable: true }
+        has_unpublished_changes: { type: boolean, description: True when the draft differs from the last dynamic publication. }
+
+    ProgramOverview:
+      type: object
+      required: [subscription_id, plan_id, subscription_status, allowed_kinds, assessment, delivery, draft]
+      properties:
+        subscription_id: { type: integer, format: int64 }
+        plan_id: { type: integer, format: int64 }
+        athlete_id: { type: integer, format: int64, nullable: true }
+        athlete_display_name: { type: string, nullable: true }
+        plan_title: { type: string, nullable: true }
+        subscription_status: { type: string, enum: [PENDING_PAYMENT, ACTIVE, EXPIRED, CANCELLED] }
+        starts_at: { type: string, format: date-time, nullable: true }
+        ends_at: { type: string, format: date-time, nullable: true }
+        allowed_kinds: { type: array, items: { $ref: '#/components/schemas/ProgramKind' } }
+        assessment: { $ref: '#/components/schemas/ProgramAssessmentInfo' }
+        delivery: { $ref: '#/components/schemas/ProgramDeliveryInfo' }
+        draft: { $ref: '#/components/schemas/ProgramDraftInfo' }
+
+    ProgramPublishRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, draft_version]
+      properties:
+        expected_revision: { type: integer, minimum: 0, description: Current unified revision (0 when nothing was published). }
+        draft_version: { type: integer, minimum: 1, description: Stored draft version to publish. }
+
+    ProgramPublishResult:
+      type: object
+      required: [subscription_id, program_revision, source, kinds, published_at]
+      properties:
+        subscription_id: { type: integer, format: int64 }
+        program_revision: { type: integer, minimum: 1 }
+        source: { type: string, enum: [DYNAMIC] }
+        kinds: { type: array, items: { $ref: '#/components/schemas/ProgramKind' } }
+        published_at: { type: string, format: date-time }
+        assessment_revision: { type: integer, nullable: true }
+
+    ProgramRevisionFile:
+      type: object
+      required: [service, file_id]
+      properties:
+        service: { $ref: '#/components/schemas/ProgramServiceCode' }
+        file_id: { type: string, format: uuid }
+
+    ProgramRevisionItem:
+      type: object
+      required: [revision, source, published_at, kinds, files]
+      properties:
+        revision: { type: integer, minimum: 1 }
+        source: { $ref: '#/components/schemas/ProgramSource' }
+        published_at: { type: string, format: date-time }
+        kinds:
+          type: array
+          description: Program kinds for DYNAMIC revisions; delivered service codes for FILE revisions.
+          items: { $ref: '#/components/schemas/ProgramServiceCode' }
+        assessment_revision: { type: integer, nullable: true }
+        draft_version: { type: integer, nullable: true }
+        file_id: { type: string, format: uuid, nullable: true, description: Set only when the revision has exactly one file. }
+        files: { type: array, items: { $ref: '#/components/schemas/ProgramRevisionFile' } }
+
+    ProgramRevisionList:
+      type: object
+      required: [subscription_id, current_revision, items]
+      properties:
+        subscription_id: { type: integer, format: int64 }
+        current_revision: { type: integer, minimum: 0 }
+        items: { type: array, items: { $ref: '#/components/schemas/ProgramRevisionItem' } }
+
+    ProgramRevisionDetail:
+      type: object
+      required: [revision, source, published_at, kinds, files]
+      properties:
+        revision: { type: integer, minimum: 1 }
+        source: { $ref: '#/components/schemas/ProgramSource' }
+        published_at: { type: string, format: date-time }
+        draft_version: { type: integer, nullable: true }
+        assessment_revision: { type: integer, nullable: true }
+        kinds: { type: array, items: { $ref: '#/components/schemas/ProgramServiceCode' } }
+        files: { type: array, items: { $ref: '#/components/schemas/ProgramRevisionFile' } }
+        content: { allOf: [{ $ref: '#/components/schemas/ProgramSnapshot' }], nullable: true, description: Frozen snapshot for DYNAMIC revisions; null for FILE revisions. }
+
+    ProgramSnapshotExerciseRef:
+      type: object
+      required: [id, name, category]
+      properties:
+        id: { type: integer, format: int64 }
+        name: { type: string }
+        name_fa: { type: string, nullable: true }
+        category: { type: string }
+        muscle_group: { type: string, nullable: true }
+
+    ProgramSnapshotExercise:
+      type: object
+      required: [position, sets, rest_seconds]
+      properties:
+        position: { type: integer }
+        exercise: { allOf: [{ $ref: '#/components/schemas/ProgramSnapshotExerciseRef' }], nullable: true, description: Frozen catalogue reference; null for a custom exercise (`name` is then set). }
+        name: { type: string, description: Custom exercise name; present only when `exercise` is null. }
+        sets: { type: integer }
+        reps_min: { type: integer, nullable: true }
+        reps_max: { type: integer, nullable: true }
+        duration_seconds: { type: integer, nullable: true }
+        rest_seconds: { type: integer }
+        tempo: { type: string, nullable: true }
+        rpe: { type: number, nullable: true }
+        notes: { type: string, nullable: true }
+
+    ProgramSnapshotWorkoutDay:
+      type: object
+      required: [day_number, title, is_rest_day, exercises]
+      properties:
+        day_number: { type: integer }
+        title: { type: string }
+        is_rest_day: { type: boolean }
+        notes: { type: string, nullable: true }
+        exercises: { type: array, items: { $ref: '#/components/schemas/ProgramSnapshotExercise' } }
+
+    ProgramSnapshotWorkout:
+      type: object
+      required: [days, summary]
+      properties:
+        days: { type: array, items: { $ref: '#/components/schemas/ProgramSnapshotWorkoutDay' } }
+        summary: { $ref: '#/components/schemas/ProgramWorkoutSummary' }
+
+    ProgramSnapshotFoodRef:
+      type: object
+      required: [id, name_fa, category]
+      properties:
+        id: { type: integer, format: int64 }
+        name_fa: { type: string }
+        name_en: { type: string, nullable: true }
+        category: { type: string }
+
+    ProgramSnapshotMealItem:
+      type: object
+      required: [position, amount, unit]
+      properties:
+        position: { type: integer }
+        food: { allOf: [{ $ref: '#/components/schemas/ProgramSnapshotFoodRef' }], nullable: true, description: Frozen catalogue reference; null for a custom item (`name` is then set). }
+        name: { type: string, description: Custom item name; present only when `food` is null. }
+        amount: { type: number }
+        unit: { type: string, enum: [SERVING, GRAM] }
+        grams: { type: number, nullable: true, description: Grams (2 decimals) for catalogue items in GRAM; null for custom SERVING items and custom items. }
+        kcal: { type: number, nullable: true, description: Null for custom items. }
+        protein_g: { type: number, nullable: true }
+        carb_g: { type: number, nullable: true }
+        fat_g: { type: number, nullable: true }
+
+    ProgramMacroTotals:
+      type: object
+      required: [kcal, protein_g, carb_g, fat_g, unknown_items]
+      properties:
+        kcal: { type: number }
+        protein_g: { type: number }
+        carb_g: { type: number }
+        fat_g: { type: number }
+        unknown_items: { type: integer }
+
+    ProgramSnapshotMeal:
+      type: object
+      required: [position, meal_type, title, items, totals]
+      properties:
+        position: { type: integer }
+        meal_type: { type: string }
+        title: { type: string }
+        time_hint: { type: string, nullable: true }
+        notes: { type: string, nullable: true }
+        items: { type: array, items: { $ref: '#/components/schemas/ProgramSnapshotMealItem' } }
+        totals: { $ref: '#/components/schemas/ProgramMacroTotals' }
+
+    ProgramSnapshotNutritionDay:
+      type: object
+      required: [day_number, title, meals, totals]
+      properties:
+        day_number: { type: integer }
+        title: { type: string }
+        notes: { type: string, nullable: true }
+        meals: { type: array, items: { $ref: '#/components/schemas/ProgramSnapshotMeal' } }
+        totals: { $ref: '#/components/schemas/ProgramMacroTotals' }
+
+    ProgramSnapshotNutritionSummary:
+      type: object
+      required: [days, meals, unknown_items]
+      properties:
+        days: { type: integer }
+        meals: { type: integer }
+        unknown_items: { type: integer }
+
+    ProgramSnapshotNutrition:
+      type: object
+      required: [days, summary]
+      properties:
+        days: { type: array, items: { $ref: '#/components/schemas/ProgramSnapshotNutritionDay' } }
+        summary: { $ref: '#/components/schemas/ProgramSnapshotNutritionSummary' }
+
+    ProgramSnapshotSupplementRef:
+      type: object
+      required: [id, name_fa, category]
+      properties:
+        id: { type: integer, format: int64 }
+        name_fa: { type: string }
+        name_en: { type: string, nullable: true }
+        category: { type: string }
+
+    ProgramSnapshotSupplementItem:
+      type: object
+      required: [position, name, dose, unit, timing, frequency]
+      properties:
+        position: { type: integer }
+        supplement: { allOf: [{ $ref: '#/components/schemas/ProgramSnapshotSupplementRef' }], nullable: true, description: Frozen catalogue reference; null for a custom supplement. }
+        name: { type: string, description: Catalogue name_fa or the custom name (always present). }
+        dose: { type: number }
+        unit: { type: string }
+        timing: { type: string }
+        frequency: { type: string }
+        notes: { type: string, nullable: true }
+
+    ProgramSnapshotSupplementSummary:
+      type: object
+      required: [count]
+      properties:
+        count: { type: integer }
+
+    ProgramSnapshotSupplement:
+      type: object
+      required: [items, summary]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/ProgramSnapshotSupplementItem' } }
+        summary: { $ref: '#/components/schemas/ProgramSnapshotSupplementSummary' }
+
+    ProgramSnapshot:
+      type: object
+      required: [schema, kinds]
+      properties:
+        schema: { type: integer, enum: [1] }
+        kinds: { type: array, items: { $ref: '#/components/schemas/ProgramKind' } }
+        workout: { allOf: [{ $ref: '#/components/schemas/ProgramSnapshotWorkout' }], description: Present when WORKOUT is in kinds. }
+        nutrition: { allOf: [{ $ref: '#/components/schemas/ProgramSnapshotNutrition' }], description: Present when NUTRITION is in kinds. }
+        supplement: { allOf: [{ $ref: '#/components/schemas/ProgramSnapshotSupplement' }], description: Present when SUPPLEMENT is in kinds. }
+      description: Immutable frozen snapshot of a dynamic publication. Catalogue names and macros are frozen at publish time.
+
+    ProgramSnapshotSection:
+      oneOf:
+        - $ref: '#/components/schemas/ProgramSnapshotWorkout'
+        - $ref: '#/components/schemas/ProgramSnapshotNutrition'
+        - $ref: '#/components/schemas/ProgramSnapshotSupplement'
+      description: One section of a snapshot (workout, nutrition or supplement) without the schema/kinds envelope.
+
+    AthleteProgramDelivery:
+      type: object
+      required: [service, source, program_revision]
+      properties:
+        service: { $ref: '#/components/schemas/ProgramServiceCode' }
+        source: { $ref: '#/components/schemas/ProgramSource' }
+        program_revision: { type: integer, minimum: 1 }
+        published_at: { type: string, format: date-time, nullable: true }
+        content: { allOf: [{ $ref: '#/components/schemas/ProgramSnapshotSection' }], nullable: true, description: Frozen section for a DYNAMIC service; null for a FILE delivery or a legacy PROGRAM code. }
+
+    AthleteProgram:
+      type: object
+      required: [subscription_id, program_revision, source, published_at, kinds, deliveries]
+      properties:
+        subscription_id: { type: integer, format: int64 }
+        program_revision: { type: integer, minimum: 1, description: Latest unified revision across file and dynamic deliveries. }
+        source: { $ref: '#/components/schemas/ProgramSource' }
+        published_at: { type: string, format: date-time }
+        kinds:
+          type: array
+          description: Program kinds of the latest revision when it is DYNAMIC; empty when it is FILE.
+          items: { $ref: '#/components/schemas/ProgramKind' }
+        content: { allOf: [{ $ref: '#/components/schemas/ProgramSnapshot' }], nullable: true, description: Snapshot when the latest revision is DYNAMIC; null when it is FILE. }
+        deliveries: { type: array, items: { $ref: '#/components/schemas/AthleteProgramDelivery' } }
+
+    ExerciseCatalogItem:
+      type: object
+      required: [id, scope, owner, name, category, equipment_level]
+      properties:
+        id: { type: integer, format: int64, description: Stable catalogue id used as exercise_id in drafts. }
+        scope: { type: string, enum: [GLOBAL, COACH] }
+        owner: { type: string, enum: [GLOBAL, OWN], description: OWN for the calling coach's custom rows. }
+        name: { type: string }
+        name_fa: { type: string, nullable: true }
+        category: { type: string, enum: [STRENGTH, CARDIO, MOBILITY, CORE, FLEXIBILITY, PLYOMETRIC] }
+        muscle_group: { type: string, nullable: true }
+        equipment_level: { type: string, enum: [NONE, BASIC, ADVANCED, GYM] }
+        description: { type: string, nullable: true }
+
+    FoodCatalogItem:
+      type: object
+      required: [id, scope, owner, name_fa, category, serving_label, serving_grams, kcal, protein_g, carb_g, fat_g]
+      properties:
+        id: { type: integer, format: int64, description: Stable catalogue id used as food_id in drafts. }
+        scope: { type: string, enum: [GLOBAL, COACH] }
+        owner: { type: string, enum: [GLOBAL, OWN] }
+        name_fa: { type: string }
+        name_en: { type: string, nullable: true }
+        category: { type: string, enum: [PROTEIN, CARBOHYDRATE, FAT, VEGETABLE, FRUIT, DAIRY, LEGUME, GRAIN, BEVERAGE, OTHER] }
+        serving_label: { type: string }
+        serving_grams: { type: number, description: Grams in one serving. }
+        kcal: { type: number }
+        protein_g: { type: number }
+        carb_g: { type: number }
+        fat_g: { type: number }
+        fiber_g: { type: number, nullable: true }
+
+    SupplementCatalogItem:
+      type: object
+      required: [id, scope, owner, name_fa, category, default_unit]
+      properties:
+        id: { type: integer, format: int64, description: Stable catalogue id used as supplement_id in drafts. }
+        scope: { type: string, enum: [GLOBAL, COACH] }
+        owner: { type: string, enum: [GLOBAL, OWN] }
+        name_fa: { type: string }
+        name_en: { type: string, nullable: true }
+        category: { type: string, enum: [PROTEIN, CREATINE, VITAMIN, MINERAL, OMEGA, AMINO_ACID, PRE_WORKOUT, OTHER] }
+        default_unit: { type: string, enum: [GRAM, MILLIGRAM, CAPSULE, TABLET, SCOOP, MILLILITER, DROP] }
+        default_note: { type: string, nullable: true }
+
+    ProgramCatalogPageMeta:
+      type: object
+      required: [page, size, totalElements, totalPages]
+      properties:
+        page: { type: integer }
+        size: { type: integer }
+        totalElements: { type: integer, format: int64 }
+        totalPages: { type: integer, description: 0 when totalElements is 0. }
+
+    ExerciseCatalogPage:
+      allOf:
+        - $ref: '#/components/schemas/ProgramCatalogPageMeta'
+        - type: object
+          properties:
+            content: { type: array, items: { $ref: '#/components/schemas/ExerciseCatalogItem' } }
+
+    FoodCatalogPage:
+      allOf:
+        - $ref: '#/components/schemas/ProgramCatalogPageMeta'
+        - type: object
+          properties:
+            content: { type: array, items: { $ref: '#/components/schemas/FoodCatalogItem' } }
+
+    SupplementCatalogPage:
+      allOf:
+        - $ref: '#/components/schemas/ProgramCatalogPageMeta'
+        - type: object
+          properties:
+            content: { type: array, items: { $ref: '#/components/schemas/SupplementCatalogItem' } }
+
+    ProgramOverviewResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          required: [data]
+          properties:
+            data: { $ref: '#/components/schemas/ProgramOverview' }
+
+    ProgramDraftViewResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          required: [data]
+          properties:
+            data: { $ref: '#/components/schemas/ProgramDraftView' }
+
+    ProgramDraftSavedResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          required: [data]
+          properties:
+            data: { $ref: '#/components/schemas/ProgramDraftSaved' }
+
+    ProgramPublishResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          required: [data]
+          properties:
+            data: { $ref: '#/components/schemas/ProgramPublishResult' }
+
+    ProgramRevisionListResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          required: [data]
+          properties:
+            data: { $ref: '#/components/schemas/ProgramRevisionList' }
+
+    ProgramRevisionDetailResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          required: [data]
+          properties:
+            data: { $ref: '#/components/schemas/ProgramRevisionDetail' }
+
+    AthleteProgramResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          required: [data]
+          properties:
+            data: { $ref: '#/components/schemas/AthleteProgram' }
+
+    ExerciseCatalogPageResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          required: [data]
+          properties:
+            data: { $ref: '#/components/schemas/ExerciseCatalogPage' }
+
+    FoodCatalogPageResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          required: [data]
+          properties:
+            data: { $ref: '#/components/schemas/FoodCatalogPage' }
+
+    SupplementCatalogPageResponse:
+      allOf:
+        - $ref: '#/components/schemas/BaseResponse'
+        - type: object
+          required: [data]
+          properties:
+            data: { $ref: '#/components/schemas/SupplementCatalogPage' }
