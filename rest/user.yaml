@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Vigo – User Service
-  version: 1.10.0
+  version: 1.11.0
   description: |
     User profiles, coach marketplace profiles, coach plans, coach–athlete relations, and admin coach vetting.
 
@@ -73,6 +73,8 @@ tags:
   - name: Internal
   - name: Dynamic program
   - name: Program catalogue
+
+  - name: Coach finance
 
 paths:
   /api/v1/users/me:
@@ -2483,6 +2485,247 @@ paths:
       security:
       - bearerAuth: []
 
+  /api/v1/coaches/me/finance/payments:
+    get:
+      tags:
+      - Coach finance
+      summary: Get coach finance report
+      operationId: getCoachFinanceReport
+      description: 'Approved coach only. All sections share filters. Period [from,to), at most 366 Tehran calendar
+        days. Weeks start Saturday; months are Gregorian. Buckets are clipped and zero-filled. Amounts are decimal
+        strings in IRR. Received = manual net + VIGO REAL; TEST and UNKNOWN excluded. Reversals restate original payment
+        period. Incompatible filters return empty results. Payment order: paidAt descending, source and ID tie-breakers.
+        Pages are zero-based and clamped.'
+      security:
+      - bearerAuth: []
+      responses:
+        '200':
+          description: OK
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              description: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceReportResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          description: Finance report unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      parameters:
+      - name: from
+        in: query
+        required: true
+        schema:
+          type: string
+          format: date-time
+      - name: to
+        in: query
+        required: true
+        schema:
+          type: string
+          format: date-time
+      - name: source
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - ALL
+          - VIGO
+          - MANUAL
+          default: ALL
+      - name: coachAthleteId
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+      - name: method
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - CASH
+          - CARD_TRANSFER
+          - BANK_TRANSFER
+          - OTHER
+          - CHECKOUT
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - RECORDED
+          - REVERSED
+          - SETTLED
+      - name: settlementKind
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - REAL
+          - TEST
+          - UNKNOWN
+      - name: granularity
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - DAY
+          - WEEK
+          - MONTH
+          default: DAY
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: size
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 100
+      - name: athletePage
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: athleteSize
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 100
+  /api/v1/coaches/me/finance/payments/manual:
+    post:
+      tags:
+      - Coach finance
+      summary: Record manual payment
+      operationId: createCoachManualPayment
+      description: Approved coach; active owned roster entry. No subscription activation or renewal. paidAt must not
+        be in the future. Same idempotency key and normalized payload returns current receipt; conflicting payload
+        returns 409.
+      security:
+      - bearerAuth: []
+      responses:
+        '201':
+          description: Created
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              description: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceManualResponse'
+        '200':
+          description: Idempotent replay
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              description: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceManualResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '409':
+          $ref: '#/components/responses/Conflict'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FinanceCreateManual'
+  /api/v1/coaches/me/finance/payments/manual/{receipt_id}/reverse:
+    post:
+      tags:
+      - Coach finance
+      summary: Reverse manual payment
+      operationId: reverseCoachManualPayment
+      description: Approved owning coach. Reversal retains the receipt and audit history. Identical replay returns
+        current reversed receipt; conflicting key or reversal returns 409.
+      security:
+      - bearerAuth: []
+      responses:
+        '200':
+          description: Reversed or replayed
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              description: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceManualResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '409':
+          $ref: '#/components/responses/Conflict'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FinanceReverseManual'
+      parameters:
+      - name: receipt_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+
 components:
   securitySchemes:
     bearerAuth:
@@ -3319,7 +3562,7 @@ components:
       properties:
         plan_id: { type: integer, format: int64 }
         url: { type: string, description: Short-lived signed URL issued by Storage. }
-        expires_at: { type: string, description: RFC 3339 UTC expiry, about 10 minutes ahead. }
+        expires_at: { type: string, description: "RFC 3339 UTC expiry, about 10 minutes ahead." }
     PlanDocumentUrlResponse:
       allOf:
         - $ref: '#/components/schemas/BaseResponse'
@@ -3762,7 +4005,7 @@ components:
             type: boolean
     AssessmentAnswers:
       type: object
-      required: []
+      # All answer fields are optional at schema level.
       additionalProperties: false
       properties:
         primaryGoal:
@@ -4160,7 +4403,7 @@ components:
       properties:
         position: { type: integer, description: Server-assigned position 1..n in array order. }
         exercise_id: { type: integer, format: int64, nullable: true }
-        name: { type: string, description: Catalogue name when exercise_id is set, otherwise the stored custom name. }
+        name: { type: string, description: "Catalogue name when exercise_id is set, otherwise the stored custom name." }
         sets: { type: integer }
         reps_min: { type: integer, nullable: true }
         reps_max: { type: integer, nullable: true }
@@ -4263,7 +4506,7 @@ components:
       type: object
       required: [kcal, protein_g, carb_g, fat_g]
       properties:
-        kcal: { type: number, description: Rounded to 1 decimal per item, then summed and averaged over nutrition days. }
+        kcal: { type: number, description: "Rounded to 1 decimal per item, then summed and averaged over nutrition days." }
         protein_g: { type: number }
         carb_g: { type: number }
         fat_g: { type: number }
@@ -4775,3 +5018,472 @@ components:
           required: [data]
           properties:
             data: { $ref: '#/components/schemas/SupplementCatalogPage' }
+
+    FinanceMeasures:
+      type: object
+      required:
+      - totalReceivedAmount
+      - manualGrossAmount
+      - manualReversedAmount
+      - manualNetAmount
+      - vigoRealAmount
+      - vigoTestAmount
+      - vigoUnknownAmount
+      - count
+      properties:
+        totalReceivedAmount:
+          type: string
+          pattern: ^[0-9]+$
+        manualGrossAmount:
+          type: string
+          pattern: ^[0-9]+$
+        manualReversedAmount:
+          type: string
+          pattern: ^[0-9]+$
+        manualNetAmount:
+          type: string
+          pattern: ^[0-9]+$
+        vigoRealAmount:
+          type: string
+          pattern: ^[0-9]+$
+        vigoTestAmount:
+          type: string
+          pattern: ^[0-9]+$
+        vigoUnknownAmount:
+          type: string
+          pattern: ^[0-9]+$
+        count:
+          type: integer
+          format: int64
+          minimum: 0
+    FinanceBucket:
+      type: object
+      required:
+      - start
+      - end
+      - totalReceivedAmount
+      - manualGrossAmount
+      - manualReversedAmount
+      - manualNetAmount
+      - vigoRealAmount
+      - vigoTestAmount
+      - vigoUnknownAmount
+      - count
+      properties:
+        start:
+          type: string
+          format: date-time
+        end:
+          type: string
+          format: date-time
+        totalReceivedAmount:
+          type: string
+          pattern: ^[0-9]+$
+        manualGrossAmount:
+          type: string
+          pattern: ^[0-9]+$
+        manualReversedAmount:
+          type: string
+          pattern: ^[0-9]+$
+        manualNetAmount:
+          type: string
+          pattern: ^[0-9]+$
+        vigoRealAmount:
+          type: string
+          pattern: ^[0-9]+$
+        vigoTestAmount:
+          type: string
+          pattern: ^[0-9]+$
+        vigoUnknownAmount:
+          type: string
+          pattern: ^[0-9]+$
+        count:
+          type: integer
+          format: int64
+          minimum: 0
+    FinanceAthleteGroup:
+      type: object
+      required:
+      - coachAthleteId
+      - athleteId
+      - athleteName
+      - totalReceivedAmount
+      - manualGrossAmount
+      - manualReversedAmount
+      - manualNetAmount
+      - vigoRealAmount
+      - vigoTestAmount
+      - vigoUnknownAmount
+      - count
+      properties:
+        coachAthleteId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+        athleteId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+        athleteName:
+          type: string
+          nullable: true
+        totalReceivedAmount:
+          type: string
+          pattern: ^[0-9]+$
+        manualGrossAmount:
+          type: string
+          pattern: ^[0-9]+$
+        manualReversedAmount:
+          type: string
+          pattern: ^[0-9]+$
+        manualNetAmount:
+          type: string
+          pattern: ^[0-9]+$
+        vigoRealAmount:
+          type: string
+          pattern: ^[0-9]+$
+        vigoTestAmount:
+          type: string
+          pattern: ^[0-9]+$
+        vigoUnknownAmount:
+          type: string
+          pattern: ^[0-9]+$
+        count:
+          type: integer
+          format: int64
+          minimum: 0
+    FinanceManualPayment:
+      type: object
+      required:
+      - id
+      - coachAthleteId
+      - athleteId
+      - athleteName
+      - amount
+      - currency
+      - paidAt
+      - source
+      - method
+      - createdAt
+      - status
+      - note
+      - reversedAt
+      - reversalReason
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        coachAthleteId:
+          type: integer
+          format: int64
+          minimum: 1
+        athleteId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+        athleteName:
+          type: string
+          nullable: true
+        amount:
+          type: string
+          pattern: ^[0-9]+$
+        currency:
+          type: string
+          enum:
+          - IRR
+        paidAt:
+          type: string
+          format: date-time
+        source:
+          type: string
+          enum:
+          - MANUAL
+        method:
+          type: string
+          enum:
+          - CASH
+          - CARD_TRANSFER
+          - BANK_TRANSFER
+          - OTHER
+        createdAt:
+          type: string
+          format: date-time
+        status:
+          type: string
+          enum:
+          - RECORDED
+          - REVERSED
+        note:
+          type: string
+          nullable: true
+        reversedAt:
+          type: string
+          format: date-time
+          nullable: true
+        reversalReason:
+          type: string
+          nullable: true
+    FinanceVigoPayment:
+      type: object
+      required:
+      - id
+      - coachAthleteId
+      - athleteId
+      - athleteName
+      - amount
+      - currency
+      - paidAt
+      - source
+      - method
+      - status
+      - settlementKind
+      - plan
+      - subscriptionActivationStatus
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        coachAthleteId:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+        athleteId:
+          type: integer
+          format: int64
+          minimum: 1
+        athleteName:
+          type: string
+          nullable: true
+        amount:
+          type: string
+          pattern: ^[0-9]+$
+        currency:
+          type: string
+          enum:
+          - IRR
+        paidAt:
+          type: string
+          format: date-time
+        source:
+          type: string
+          enum:
+          - VIGO
+        method:
+          type: string
+          enum:
+          - CHECKOUT
+        status:
+          type: string
+          enum:
+          - SETTLED
+        settlementKind:
+          type: string
+          enum:
+          - REAL
+          - TEST
+          - UNKNOWN
+        plan:
+          type: object
+          required:
+          - planId
+          - title
+          properties:
+            planId:
+              type: integer
+              format: int64
+              minimum: 1
+            title:
+              type: string
+        subscriptionActivationStatus:
+          type: string
+          enum:
+          - PENDING
+          - ACTIVATED
+          - null
+          nullable: true
+    FinancePayment:
+      oneOf:
+      - $ref: '#/components/schemas/FinanceManualPayment'
+      - $ref: '#/components/schemas/FinanceVigoPayment'
+      discriminator:
+        propertyName: source
+        mapping:
+          MANUAL: '#/components/schemas/FinanceManualPayment'
+          VIGO: '#/components/schemas/FinanceVigoPayment'
+    FinancePaymentPage:
+      type: object
+      required:
+      - items
+      - page
+      - size
+      - totalElements
+      - totalPages
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/FinancePayment'
+        page:
+          type: integer
+          format: int64
+          minimum: 0
+        size:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 100
+        totalElements:
+          type: integer
+          format: int64
+          minimum: 0
+        totalPages:
+          type: integer
+          format: int64
+          minimum: 0
+    FinanceAthletePage:
+      type: object
+      required:
+      - items
+      - page
+      - size
+      - totalElements
+      - totalPages
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/FinanceAthleteGroup'
+        page:
+          type: integer
+          format: int64
+          minimum: 0
+        size:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 100
+        totalElements:
+          type: integer
+          format: int64
+          minimum: 0
+        totalPages:
+          type: integer
+          format: int64
+          minimum: 0
+    FinanceReport:
+      type: object
+      required:
+      - currency
+      - summary
+      - series
+      - payments
+      - byAthlete
+      properties:
+        currency:
+          type: string
+          enum:
+          - IRR
+        summary:
+          $ref: '#/components/schemas/FinanceMeasures'
+        series:
+          type: object
+          required:
+          - timezone
+          - granularity
+          - buckets
+          properties:
+            timezone:
+              type: string
+              enum:
+              - Asia/Tehran
+            granularity:
+              type: string
+              enum:
+              - DAY
+              - WEEK
+              - MONTH
+            buckets:
+              type: array
+              items:
+                $ref: '#/components/schemas/FinanceBucket'
+        payments:
+          $ref: '#/components/schemas/FinancePaymentPage'
+        byAthlete:
+          $ref: '#/components/schemas/FinanceAthletePage'
+    FinanceCreateManual:
+      type: object
+      required:
+      - coachAthleteId
+      - amount
+      - currency
+      - method
+      - paidAt
+      - idempotencyKey
+      properties:
+        coachAthleteId:
+          type: integer
+          format: int64
+          minimum: 1
+        amount:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 9007199254740991
+        currency:
+          type: string
+          enum:
+          - IRR
+        method:
+          type: string
+          enum:
+          - CASH
+          - CARD_TRANSFER
+          - BANK_TRANSFER
+          - OTHER
+        paidAt:
+          type: string
+          format: date-time
+        note:
+          type: string
+          maxLength: 500
+          nullable: true
+        idempotencyKey:
+          type: string
+          format: uuid
+    FinanceReverseManual:
+      type: object
+      required:
+      - reason
+      - idempotencyKey
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+        idempotencyKey:
+          type: string
+          format: uuid
+    FinanceReportResponse:
+      allOf:
+      - $ref: '#/components/schemas/BaseResponse'
+      - type: object
+        required:
+        - data
+        properties:
+          data:
+            $ref: '#/components/schemas/FinanceReport'
+    FinanceManualResponse:
+      allOf:
+      - $ref: '#/components/schemas/BaseResponse'
+      - type: object
+        required:
+        - data
+        properties:
+          data:
+            $ref: '#/components/schemas/FinanceManualPayment'
